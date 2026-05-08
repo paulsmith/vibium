@@ -75,8 +75,8 @@ Command reference for every Vibium surface: wire protocol, CLI, MCP tools, JS cl
 | 58 | Capture event (before action) | *client-side* | — | — | `page.capture.event(name, fn?)` | `page.capture.event(name, fn?)` |
 | 59 | Capture download (before action) | *client-side* | — | — | `page.capture.download(fn?)` | `page.capture.download(fn?)` |
 | 60 | Capture dialog (before action) | *client-side* | — | — | `page.capture.dialog(fn?)` | `page.capture.dialog(fn?)` |
-| 61 | Get buffered console messages | *client-side* | — | — | `page.consoleMessages()` | `page.console_messages()` |
-| 62 | Get buffered page errors | *client-side* | — | — | `page.errors()` | `page.errors()` |
+| 61 | Get buffered console messages | *client-side / daemon buffer* | `vibium console` | `browser_console` | `page.consoleMessages()` | `page.console_messages()` |
+| 62 | Get buffered page errors | *client-side / daemon buffer* | `vibium errors` | `browser_errors` | `page.errors()` | `page.errors()` |
 
 ## Element
 

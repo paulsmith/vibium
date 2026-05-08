@@ -37,6 +37,21 @@ func (c *Client) SendCommand(method string, params interface{}) (*Message, error
 	return c.SendCommandWithTimeout(method, params, defaultCommandTimeout)
 }
 
+// SendCommandNoWait sends a BiDi command without waiting for its response.
+// This is useful from event handlers that are already running inside the
+// receive loop and need to unblock the browser, such as network intercepts.
+func (c *Client) SendCommandNoWait(method string, params interface{}) error {
+	cmd := NewCommand(method, params)
+	data, err := cmd.Marshal()
+	if err != nil {
+		return fmt.Errorf("failed to marshal command: %w", err)
+	}
+	if c.verbose {
+		fmt.Printf("       --> %s\n", string(data))
+	}
+	return c.conn.Send(string(data))
+}
+
 // SendCommandWithTimeout sends a BiDi command and waits for the response with a custom timeout.
 func (c *Client) SendCommandWithTimeout(method string, params interface{}, timeout time.Duration) (*Message, error) {
 	cmd := NewCommand(method, params)

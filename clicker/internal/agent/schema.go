@@ -236,6 +236,10 @@ func GetToolSchemas() []Tool {
 						"type":        "string",
 						"description": "URL to navigate to in the new page (optional)",
 					},
+					"label": map[string]interface{}{
+						"type":        "string",
+						"description": "Human-readable label for this page (optional)",
+					},
 				},
 				"additionalProperties": false,
 			},
@@ -251,7 +255,7 @@ func GetToolSchemas() []Tool {
 		},
 		{
 			Name:        "browser_switch_page",
-			Description: "Switch to a browser page by index or URL substring",
+			Description: "Switch to a browser page by index, label, or URL substring",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -261,7 +265,11 @@ func GetToolSchemas() []Tool {
 					},
 					"url": map[string]interface{}{
 						"type":        "string",
-						"description": "URL substring to match (alternative to index)",
+						"description": "URL substring to match (alternative to index or label)",
+					},
+					"label": map[string]interface{}{
+						"type":        "string",
+						"description": "Page label to switch to (alternative to index)",
 					},
 				},
 				"additionalProperties": false,
@@ -385,6 +393,36 @@ func GetToolSchemas() []Tool {
 			InputSchema: map[string]interface{}{
 				"type":                 "object",
 				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_console",
+			Description: "Read buffered page console messages and clear the buffer",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"clear": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Clear buffered messages without printing them",
+						"default":     false,
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_errors",
+			Description: "Read buffered uncaught JavaScript errors from the page and clear the buffer",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"clear": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Clear buffered errors without printing them",
+						"default":     false,
+					},
+				},
 				"additionalProperties": false,
 			},
 		},
@@ -739,6 +777,10 @@ func GetToolSchemas() []Tool {
 						"type":        "string",
 						"description": "CSS selector to scope element discovery to a subtree (e.g. \"nav\", \"#sidebar\")",
 					},
+					"urls":    map[string]interface{}{"type": "boolean", "description": "Include target URLs when available"},
+					"compact": map[string]interface{}{"type": "boolean", "description": "Use compact output"},
+					"depth":   map[string]interface{}{"type": "number", "description": "DOM ancestor depth to include in labels"},
+					"format":  map[string]interface{}{"type": "string", "enum": []string{"text", "json"}, "description": "Map output format"},
 				},
 				"additionalProperties": false,
 			},
@@ -920,6 +962,28 @@ func GetToolSchemas() []Tool {
 			},
 		},
 		{
+			Name:        "browser_dialog_pending",
+			Description: "List recent dialogs auto-handled by Vibium",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"clear": map[string]interface{}{"type": "boolean", "description": "Clear buffered dialog records after listing", "default": false},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_activity",
+			Description: "List recent daemon command activity",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"limit": map[string]interface{}{"type": "number", "description": "Maximum activity entries to return", "default": 50},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
 			Name:        "browser_get_cookies",
 			Description: "List all cookies for the current page",
 			InputSchema: map[string]interface{}{
@@ -1079,6 +1143,18 @@ func GetToolSchemas() []Tool {
 					"devicePixelRatio": map[string]interface{}{
 						"type":        "number",
 						"description": "Device pixel ratio (optional, e.g., 2 for Retina)",
+					},
+					"userAgent": map[string]interface{}{
+						"type":        "string",
+						"description": "Navigator user agent override for named device emulation",
+					},
+					"isMobile": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Whether the emulated device should be treated as mobile",
+					},
+					"hasTouch": map[string]interface{}{
+						"type":        "boolean",
+						"description": "Whether the emulated device exposes touch points",
 					},
 				},
 				"required":             []string{"width", "height"},
@@ -1398,6 +1474,288 @@ func GetToolSchemas() []Tool {
 					},
 				},
 				"required":             []string{"path"},
+				"additionalProperties": false,
+			},
+		},
+		// --- Debugging / browser gap helpers ---
+		{
+			Name:        "browser_key_down",
+			Description: "Hold a key down in the active page",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"key": map[string]interface{}{"type": "string", "description": "Key to hold, e.g. Shift"},
+				},
+				"required":             []string{"key"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_key_up",
+			Description: "Release a held key in the active page",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"key": map[string]interface{}{"type": "string", "description": "Key to release, e.g. Shift"},
+				},
+				"required":             []string{"key"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_keyboard_type",
+			Description: "Type text into the focused element",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"text": map[string]interface{}{"type": "string", "description": "Text to type"},
+				},
+				"required":             []string{"text"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_insert_text",
+			Description: "Insert text into the focused element without synthesizing key events",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"text": map[string]interface{}{"type": "string", "description": "Text to insert"},
+				},
+				"required":             []string{"text"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_activity",
+			Description: "List recent daemon command activity",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"limit": map[string]interface{}{"type": "number", "description": "Maximum activity entries to return", "default": 50},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_requests",
+			Description: "List buffered network request/response events with optional filters",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"filter": map[string]interface{}{"type": "string", "description": "URL substring filter"},
+					"method": map[string]interface{}{"type": "string", "description": "HTTP method filter"},
+					"type":   map[string]interface{}{"type": "string", "description": "Initiator type filter"},
+					"status": map[string]interface{}{"type": "number", "description": "HTTP status filter"},
+					"clear":  map[string]interface{}{"type": "boolean", "description": "Clear the buffer after listing", "default": false},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_route",
+			Description: "Add a stateful network route to continue, abort, or fulfill matching requests",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pattern":     map[string]interface{}{"type": "string", "description": "URL substring or wildcard pattern"},
+					"action":      map[string]interface{}{"type": "string", "enum": []string{"continue", "abort", "fulfill"}, "default": "continue"},
+					"body":        map[string]interface{}{"type": "string", "description": "Fulfill response body"},
+					"status":      map[string]interface{}{"type": "number", "description": "Fulfill response status", "default": 200},
+					"contentType": map[string]interface{}{"type": "string", "description": "Fulfill response Content-Type"},
+					"headers":     map[string]interface{}{"type": "object", "description": "Fulfill response headers"},
+				},
+				"required":             []string{"pattern"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_unroute",
+			Description: "Remove a network route by pattern, or all routes when omitted",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pattern": map[string]interface{}{"type": "string", "description": "Pattern to remove"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_routes",
+			Description: "List active network routes",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_har_start",
+			Description: "Start HAR recording from network events",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_network_har_stop",
+			Description: "Stop HAR recording and save a HAR file",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path": map[string]interface{}{"type": "string", "description": "Output HAR path", "default": "network.har"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_vitals",
+			Description: "Report page Web Vitals and navigation timing metrics",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_react_tree",
+			Description: "Inspect a React app's fiber tree via the React DevTools hook",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_react_inspect",
+			Description: "Inspect a React fiber from the last tree scan",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"fiberId": map[string]interface{}{"type": "string", "description": "Fiber ID returned by browser_react_tree"},
+				},
+				"required":             []string{"fiberId"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_react_renders_start",
+			Description: "Start tracking React commit activity via the React DevTools hook",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_react_renders_stop",
+			Description: "Stop tracking React commit activity and return collected commits",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_react_suspense",
+			Description: "List React Suspense boundaries via the React DevTools hook",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_profiler_start",
+			Description: "Start lightweight page profiling with PerformanceObserver",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_profiler_stop",
+			Description: "Stop lightweight page profiling and return collected long task, event, resource, mark, and measure data",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_inspect",
+			Description: "Return the current page DevTools frontend URL when Chrome exposes a debugger endpoint",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_add_init_script",
+			Description: "Add a script that runs before page scripts in a browser user context",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"script":      map[string]interface{}{"type": "string", "description": "JavaScript source to run"},
+					"userContext": map[string]interface{}{"type": "string", "description": "Browser user context ID", "default": "default"},
+				},
+				"required":             []string{"script"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_remove_init_script",
+			Description: "Remove a preload script by ID",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"script": map[string]interface{}{"type": "string", "description": "Preload script ID returned by browser_add_init_script"},
+				},
+				"required":             []string{"script"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_clipboard_read",
+			Description: "Read browser clipboard text from the active page",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_clipboard_write",
+			Description: "Write text to the browser clipboard from the active page",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"text": map[string]interface{}{"type": "string", "description": "Text to write"},
+				},
+				"required":             []string{"text"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_clipboard_copy",
+			Description: "Copy the active page selection to the browser clipboard",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "browser_clipboard_paste",
+			Description: "Paste clipboard text, or explicit text, into the focused element",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"text": map[string]interface{}{"type": "string", "description": "Optional text to paste instead of reading clipboard"},
+				},
 				"additionalProperties": false,
 			},
 		},

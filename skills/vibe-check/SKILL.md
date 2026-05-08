@@ -49,7 +49,12 @@ vibium go https://example.com && vibium map && vibium click @e3 && vibium diff m
 ### Discovery
 - `vibium map` — map interactive elements with @refs (recommended before interacting)
 - `vibium map --selector "nav"` — scope map to elements within a CSS subtree
+- `vibium map --urls --compact` — compact map output with target URLs
+- `vibium map --format json` — structured refs/selectors/labels/URLs
 - `vibium diff map` — compare current vs last map (see what changed)
+- `vibium diff snapshot --baseline map.txt` — compare current map to a saved baseline
+- `vibium diff screenshot --baseline before.png -o diff.png` — pixel-compare current screenshot
+- `vibium diff url <url-a> <url-b> -o diff.png` — compare screenshots of two URLs
 
 ### Navigation
 - `vibium go <url>` — go to a page
@@ -74,6 +79,20 @@ vibium go https://example.com && vibium map && vibium click @e3 && vibium diff m
 - `vibium find title "Settings"` — find by title attribute → `@e1`
 - `vibium find role <role>` — find element by ARIA role → `@e1` (`--name` for accessible name filter)
 - `vibium eval "<js>"` — run JavaScript and print result (`--stdin` to read from stdin)
+- `vibium console` — show console messages emitted since the last read (`--clear` to discard them)
+- `vibium errors` — show uncaught JavaScript errors emitted since the last read (`--clear` to discard them)
+- `vibium vitals` — report page timing and Web Vitals metrics
+- `vibium react tree` — inspect React fiber tree via the React DevTools hook
+- `vibium react inspect <fiber-id>` — inspect props/state for a fiber returned by `react tree`
+- `vibium react renders start` / `vibium react renders stop` — track React commit activity
+- `vibium react suspense` — list React Suspense boundaries
+- `vibium profiler start` / `vibium profiler stop` — capture lightweight long-task, event, resource, mark, and measure profile data
+- `vibium inspect` — print the current page DevTools URL (`--open` to launch it)
+- `vibium network requests` — show buffered network request/response events (`--filter`, `--method`, `--type`, `--status`, `--clear`)
+- `vibium network route "<pattern>" --abort` — abort matching requests
+- `vibium network route "<pattern>" --body '{"ok":true}' --content-type application/json` — fulfill matching requests
+- `vibium network unroute ["pattern"]` — remove matching routes or all routes
+- `vibium network har start` / `vibium network har stop -o network.har` — record a HAR file from network events
 - `vibium count "<selector>"` — count matching elements
 - `vibium screenshot -o file.png` — capture screenshot (`--full-page`, `--annotate`)
 - `vibium a11y-tree` — accessibility tree (`--everything` for all nodes)
@@ -89,6 +108,14 @@ vibium go https://example.com && vibium map && vibium click @e3 && vibium diff m
 - `vibium scroll [direction]` — scroll page (`--amount N`, `--selector`)
 - `vibium scroll into-view "<selector>"` — scroll element into view (centered)
 - `vibium keys "<combo>"` — press keys (Enter, Control+a, Shift+Tab)
+- `vibium keys down <key>` — hold a key down until released
+- `vibium keys up <key>` — release a held key
+- `vibium keys type "<text>"` — type into the focused element
+- `vibium keys insert "<text>"` — insert text into the focused element without key events
+- `vibium clipboard read` — read browser clipboard text
+- `vibium clipboard write "<text>"` — write browser clipboard text
+- `vibium clipboard copy` — copy selected page text
+- `vibium clipboard paste ["text"]` — paste text into the focused element
 - `vibium select "<selector>" "<value>"` — pick a dropdown option
 - `vibium check "<selector>"` — check a checkbox/radio (idempotent)
 - `vibium uncheck "<selector>"` — uncheck a checkbox (idempotent)
@@ -123,10 +150,12 @@ vibium go https://example.com && vibium map && vibium click @e3 && vibium diff m
 ### Dialogs
 - `vibium dialog accept [text]` — accept dialog (optionally with prompt text)
 - `vibium dialog dismiss` — dismiss dialog
+- `vibium dialog pending` — list recent dialogs auto-handled by Vibium (`--clear` to discard)
 
 ### Emulation
 - `vibium viewport` — get current viewport dimensions
 - `vibium viewport <width> <height>` — set viewport size (`--dpr` for device pixel ratio)
+- `vibium viewport --device "iPhone 15 Pro"` — use a named phone/tablet/desktop viewport preset
 - `vibium window` — get OS browser window dimensions and state
 - `vibium window <width> <height> [x] [y]` — set window size and position (`--state`)
 - `vibium media` — override CSS media features (`--color-scheme`, `--reduced-motion`, `--forced-colors`, `--contrast`, `--media`)
@@ -150,28 +179,40 @@ vibium go https://example.com && vibium map && vibium click @e3 && vibium diff m
 - `vibium cookies clear` — clear all cookies
 
 ### Storage State
-- `vibium storage` — export cookies + localStorage + sessionStorage (`-o state.json`)
-- `vibium storage restore <path>` — restore state from JSON file
+- `vibium storage` — export cookies + localStorage + sessionStorage (`-o state.json`, `--encrypt` with `VIBIUM_AUTH_KEY`)
+- `vibium storage restore <path>` — restore state from JSON file (`--encrypted` for encrypted exports)
+
+### Init Scripts
+- `vibium init-script add <file.js>` — run a script before page scripts on future navigations
+- `vibium init-script remove <script-id>` — remove a preload script
 
 ### Downloads
 - `vibium download dir <path>` — set download directory
 
 ### Pages
 - `vibium pages` — list open pages
-- `vibium page new [url]` — open new page
-- `vibium page switch <index|url>` — switch page
+- `vibium page new [url] --label <name>` — open new page with an optional label
+- `vibium page switch <index|url|label>` — switch page
 - `vibium page close [index]` — close page
 
 ### Debug
 - `vibium highlight "<selector>"` — highlight element visually (3 seconds)
+- `vibium inspect --open` — open DevTools for the current page when Chrome exposes a debugger endpoint
+- `vibium dashboard start` — run a local dashboard with live screenshot, URL/title, pages, and console output (`--port`)
 
 ### Session
+- `vibium batch "go <url>" "map" "click @e1"` — run multiple common commands in one invocation
+- `vibium chat "<instruction>"` — ask a configured LLM to plan and execute Vibium commands (`--repl`, `--print-prompt`, `--plan`)
+- `vibium skills get` — print the skill content bundled with this binary
+- `vibium auth save <name> --username <user> --password-stdin` — save credentials encrypted with `VIBIUM_AUTH_KEY` (`VIBIUM_AUTH_VAULT` can override the vault path)
+- `vibium auth login <name> --username-selector <sel> --password-selector <sel> [--submit-selector <sel>]` — fill login fields from the encrypted vault
 - `vibium start` — start a local browser session
 - `vibium start <url>` — start connected to a remote browser
 - `vibium stop` — stop the browser session
 - `vibium daemon start` — start background browser
 - `vibium daemon status` — check if running
 - `vibium daemon stop` — stop daemon
+- `vibium doctor` — check browser install, daemon paths, cache writability, and live launch (`--quick`, `--offline`, `--fix`, global `--json`)
 
 ## Common Patterns
 
@@ -339,6 +380,20 @@ Refs (`@e1`, `@e2`) are invalidated when the page changes. Always re-map after:
 |------|-------------|
 | `--headless` | Hide browser window |
 | `--json` | Output as JSON |
+| `--config` | Load defaults from a Vibium JSON config file |
+| `--profile-dir` | Use a persistent Chrome profile directory |
+| `--session-name` | Use a managed persistent Vibium session profile |
+| `--profile` | Copy and reuse a named local Chrome profile |
+| `--auto-connect` | Discover and connect to a local running WebDriver BiDi endpoint |
+| `--engine` | Browser engine (`chrome` or `lightpanda`; Lightpanda requires a BiDi/WebSocket endpoint env var) |
+| `--provider` | Resolve a remote browser provider endpoint from environment variables |
+| `--extension` | Load a Chrome extension directory (repeatable) |
+| `--init-script` | Run a JavaScript file before page scripts (repeatable) |
+| `--allowed-domain` | Block navigation and sub-resource requests outside an allow-list |
+| `--action-policy` | Load a JSON allow/deny policy for command execution |
+| `--confirm-actions` | Prompt before daemon-backed browser actions |
+| `--content-boundaries` | Wrap daemon text output in untrusted-content boundary markers |
+| `--max-output` | Truncate text output after this many bytes |
 | `-v, --verbose` | Debug logging |
 
 ## Tips
@@ -357,3 +412,4 @@ Refs (`@e1`, `@e2`) are invalidated when the page changes. Always re-map after:
 - `vibium check`/`vibium uncheck` are idempotent — safe to call without checking state first
 - Screenshots save to the current directory by default (`-o` to change)
 - Use `vibium storage` / `vibium storage restore` to persist auth across sessions
+- Use `vibium init-script add` for shims or instrumentation that must exist before page JavaScript runs

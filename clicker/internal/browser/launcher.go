@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/vibium/clicker/internal/bidi"
@@ -50,9 +51,11 @@ func (pw *prefixWriter) Write(p []byte) (n int, err error) {
 
 // LaunchOptions contains options for launching the browser.
 type LaunchOptions struct {
-	Headless bool
-	Port     int  // Chromedriver port, 0 = auto-select
-	Verbose  bool // Show chromedriver output
+	Headless   bool
+	Port       int  // Chromedriver port, 0 = auto-select
+	Verbose    bool // Show chromedriver output
+	ProfileDir string
+	Extensions []string
 }
 
 // LaunchResult contains the result of launching the browser via chromedriver.
@@ -63,6 +66,8 @@ type LaunchResult struct {
 	ChromedriverCmd *exec.Cmd
 	Port            int
 	UserDataDir     string // Chrome temp profile dir — cleaned up on Close()
+	KeepUserDataDir bool
+	DebuggerAddress string
 }
 
 // sessionRequest is the payload for creating a new session.
@@ -153,10 +158,11 @@ func Launch(opts LaunchOptions) (*LaunchResult, error) {
 	conn, connErr := bidi.Connect(wsURL)
 	if connErr == nil {
 		client := bidi.NewClient(conn)
-		caps := buildCapabilities(chromePath, opts.Headless)
+		caps := buildCapabilities(chromePath, opts)
 		result, sessionErr := client.SessionNew(caps)
 		if sessionErr == nil {
 			userDataDir, _ := result.Capabilities["userDataDir"].(string)
+			debuggerAddress := debuggerAddressFromCapabilities(result.Capabilities)
 			log.Info("browser launched via BiDi session.new", "sessionId", result.SessionID)
 			return &LaunchResult{
 				BidiConn:        conn,
@@ -164,6 +170,8 @@ func Launch(opts LaunchOptions) (*LaunchResult, error) {
 				ChromedriverCmd: cmd,
 				Port:            port,
 				UserDataDir:     userDataDir,
+				KeepUserDataDir: opts.ProfileDir != "",
+				DebuggerAddress: debuggerAddress,
 			}, nil
 		}
 		log.Debug("BiDi session.new failed, falling back to HTTP", "error", sessionErr)
@@ -173,7 +181,7 @@ func Launch(opts LaunchOptions) (*LaunchResult, error) {
 	}
 
 	// Fallback: HTTP POST /session (original path)
-	sessionID, httpWsURL, userDataDir, err := createSession(baseURL, chromePath, opts.Headless, opts.Verbose)
+	sessionID, httpWsURL, userDataDir, debuggerAddress, err := createSession(baseURL, chromePath, opts)
 	if err != nil {
 		cmd.Process.Kill()
 		return nil, fmt.Errorf("failed to create session: %w", err)
@@ -186,6 +194,8 @@ func Launch(opts LaunchOptions) (*LaunchResult, error) {
 		ChromedriverCmd: cmd,
 		Port:            port,
 		UserDataDir:     userDataDir,
+		KeepUserDataDir: opts.ProfileDir != "",
+		DebuggerAddress: debuggerAddress,
 	}, nil
 }
 
@@ -216,7 +226,7 @@ func waitForChromedriver(baseURL string, timeout time.Duration) error {
 }
 
 // chromeArgs returns the standard Chrome launch arguments.
-func chromeArgs(headless bool) []string {
+func chromeArgs(opts LaunchOptions) []string {
 	args := []string{
 		"--no-first-run",
 		"--no-default-browser-check",
@@ -231,7 +241,6 @@ func chromeArgs(headless bool) []string {
 		"--disable-component-update",
 		"--disable-default-apps",
 		"--disable-dev-shm-usage",
-		"--disable-extensions",
 		"--disable-notifications",
 		"--disable-features=TranslateUI,PasswordLeakDetection",
 		"--disable-hang-monitor",
@@ -247,14 +256,23 @@ func chromeArgs(headless bool) []string {
 		"--use-mock-keychain",
 	}
 	args = append(args, platformChromeArgs()...)
-	if headless {
+	if opts.Headless {
 		args = append(args, "--headless=new")
+	}
+	if opts.ProfileDir != "" {
+		args = append(args, "--user-data-dir="+opts.ProfileDir)
+	}
+	if len(opts.Extensions) == 0 {
+		args = append(args, "--disable-extensions")
+	} else {
+		joined := strings.Join(opts.Extensions, ",")
+		args = append(args, "--disable-extensions-except="+joined, "--load-extension="+joined)
 	}
 	return args
 }
 
 // buildCapabilities returns the capabilities map for BiDi session.new.
-func buildCapabilities(chromePath string, headless bool) map[string]interface{} {
+func buildCapabilities(chromePath string, opts LaunchOptions) map[string]interface{} {
 	return map[string]interface{}{
 		"alwaysMatch": map[string]interface{}{
 			"browserName":  "chrome",
@@ -264,12 +282,12 @@ func buildCapabilities(chromePath string, headless bool) map[string]interface{} 
 			},
 			"goog:chromeOptions": map[string]interface{}{
 				"binary":          chromePath,
-				"args":            chromeArgs(headless),
+				"args":            chromeArgs(opts),
 				"excludeSwitches": []string{"enable-automation", "enable-logging"},
 				"prefs": map[string]interface{}{
-					"credentials_enable_service":                          false,
-					"profile.password_manager_enabled":                    false,
-					"profile.password_manager_leak_detection":             false,
+					"credentials_enable_service":                           false,
+					"profile.password_manager_enabled":                     false,
+					"profile.password_manager_leak_detection":              false,
 					"profile.default_content_setting_values.notifications": 2,
 				},
 			},
@@ -278,56 +296,66 @@ func buildCapabilities(chromePath string, headless bool) map[string]interface{} 
 }
 
 // createSession creates a new WebDriver session with BiDi enabled via HTTP.
-func createSession(baseURL, chromePath string, headless, verbose bool) (string, string, string, error) {
+func createSession(baseURL, chromePath string, opts LaunchOptions) (string, string, string, string, error) {
 	reqBody := map[string]interface{}{
-		"capabilities": buildCapabilities(chromePath, headless),
+		"capabilities": buildCapabilities(chromePath, opts),
 	}
 
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 
-	if verbose {
+	if opts.Verbose {
 		fmt.Println("       ------- POST /session -------")
 		fmt.Printf("       --> %s\n", string(jsonBody))
 	}
 
 	resp, err := http.Post(baseURL+"/session", "application/json", bytes.NewReader(jsonBody))
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return "", "", "", fmt.Errorf("failed to create session: HTTP %d", resp.StatusCode)
+		return "", "", "", "", fmt.Errorf("failed to create session: HTTP %d", resp.StatusCode)
 	}
 
 	// Read response body for logging and parsing
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", "", "", fmt.Errorf("failed to read session response: %w", err)
+		return "", "", "", "", fmt.Errorf("failed to read session response: %w", err)
 	}
 
-	if verbose {
+	if opts.Verbose {
 		fmt.Printf("       <-- %s\n", string(respBody))
 		fmt.Println("       ------------------------------")
 	}
 
 	var sessResp sessionResponse
 	if err := json.Unmarshal(respBody, &sessResp); err != nil {
-		return "", "", "", fmt.Errorf("failed to decode session response: %w", err)
+		return "", "", "", "", fmt.Errorf("failed to decode session response: %w", err)
 	}
 
 	wsURL, ok := sessResp.Value.Capabilities["webSocketUrl"].(string)
 	if !ok || wsURL == "" {
-		return "", "", "", fmt.Errorf("webSocketUrl not found in session capabilities")
+		return "", "", "", "", fmt.Errorf("webSocketUrl not found in session capabilities")
 	}
 
 	// Extract the Chrome user-data-dir so we can clean it up on Close()
 	userDataDir, _ := sessResp.Value.Capabilities["userDataDir"].(string)
+	debuggerAddress := debuggerAddressFromCapabilities(sessResp.Value.Capabilities)
 
-	return sessResp.Value.SessionID, wsURL, userDataDir, nil
+	return sessResp.Value.SessionID, wsURL, userDataDir, debuggerAddress, nil
+}
+
+func debuggerAddressFromCapabilities(caps map[string]interface{}) string {
+	chromeOptions, ok := caps["goog:chromeOptions"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	debuggerAddress, _ := chromeOptions["debuggerAddress"].(string)
+	return debuggerAddress
 }
 
 // Close terminates a chromedriver session and process.
@@ -348,7 +376,7 @@ func (r *LaunchResult) Close() error {
 	}
 
 	// Clean up the Chrome temp profile directory
-	if r.UserDataDir != "" {
+	if r.UserDataDir != "" && !r.KeepUserDataDir {
 		log.Debug("removing Chrome user data dir", "path", r.UserDataDir)
 		os.RemoveAll(r.UserDataDir)
 	}
@@ -427,4 +455,3 @@ func cleanupChromeTempDirs() {
 		log.Debug("cleaned up Chrome temp dirs", "count", count)
 	}
 }
-

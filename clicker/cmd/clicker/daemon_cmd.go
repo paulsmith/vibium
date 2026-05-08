@@ -197,12 +197,23 @@ func runDaemonForeground(idleTimeout time.Duration, connectFlag string, headerFl
 	}
 
 	screenshotDir := ""
-	defaultDir, err := paths.GetScreenshotDir()
-	if err == nil {
-		screenshotDir = defaultDir
+	if configScreenshotDir != "" || configLoaded.ScreenshotDir != nil {
+		screenshotDir = configScreenshotDir
+	} else {
+		defaultDir, err := paths.GetScreenshotDir()
+		if err == nil {
+			screenshotDir = defaultDir
+		}
 	}
 
 	connectURL, connectHeaders := resolveConnect(connectFlag, headerFlags)
+	if connectURL == "" && autoConnect {
+		connectURL = autoConnectURL()
+	}
+	if engine == "lightpanda" && connectURL == "" {
+		fmt.Fprintln(os.Stderr, "--engine lightpanda requires LIGHTPANDA_BIDI_URL, LIGHTPANDA_WS_URL, or LIGHTPANDA_CONNECT_URL")
+		os.Exit(1)
+	}
 
 	d := daemon.New(daemon.Options{
 		Version:        version,
@@ -211,6 +222,10 @@ func runDaemonForeground(idleTimeout time.Duration, connectFlag string, headerFl
 		IdleTimeout:    idleTimeout,
 		ConnectURL:     connectURL,
 		ConnectHeaders: connectHeaders,
+		ProfileDir:     profileDir,
+		Extensions:     extensions,
+		InitScripts:    initScripts,
+		AllowedDomains: allowedDomains,
 	})
 
 	// Install signal handler for clean shutdown
@@ -252,6 +267,30 @@ func daemonize(idleTimeout time.Duration, connectFlag string, headerFlags []stri
 		fmt.Sprintf("--idle-timeout=%s", idleTimeout)}
 	if headless {
 		args = append(args, "--headless")
+	}
+	if profileDir != "" {
+		args = append(args, fmt.Sprintf("--profile-dir=%s", profileDir))
+	}
+	if sessionName != "" {
+		args = append(args, fmt.Sprintf("--session-name=%s", sessionName))
+	}
+	if chromeProfileName != "" {
+		args = append(args, fmt.Sprintf("--profile=%s", chromeProfileName))
+	}
+	if autoConnect {
+		args = append(args, "--auto-connect")
+	}
+	if engine != "" && engine != "chrome" {
+		args = append(args, fmt.Sprintf("--engine=%s", engine))
+	}
+	for _, extension := range extensions {
+		args = append(args, fmt.Sprintf("--extension=%s", extension))
+	}
+	for _, initScript := range initScripts {
+		args = append(args, fmt.Sprintf("--init-script=%s", initScript))
+	}
+	for _, domain := range allowedDomains {
+		args = append(args, fmt.Sprintf("--allowed-domain=%s", domain))
 	}
 
 	// Forward connect flags to child process

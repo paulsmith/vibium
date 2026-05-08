@@ -36,6 +36,33 @@ func newSkillCmd() *cobra.Command {
 	return cmd
 }
 
+func newSkillsCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "skills",
+		Short: "Read skills bundled with this Vibium binary",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			cmd.Help()
+		},
+	}
+
+	getCmd := &cobra.Command{
+		Use:   "get [name]",
+		Short: "Print bundled skill content",
+		Args:  cobra.MaximumNArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			if len(args) == 1 && args[0] != "vibe-check" {
+				printError(fmt.Errorf("unknown bundled skill: %s", args[0]))
+				return
+			}
+			fmt.Print(skillMD)
+		},
+	}
+
+	cmd.AddCommand(getCmd)
+	return cmd
+}
+
 func installSkill() error {
 	home, err := os.UserHomeDir()
 	if err != nil {

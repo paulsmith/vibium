@@ -105,6 +105,10 @@ The server provides browser automation tools:
 					ScreenshotDir:  screenshotDir,
 					ConnectURL:     connectURL,
 					ConnectHeaders: connectHeaders,
+					ProfileDir:     profileDir,
+					Extensions:     extensions,
+					InitScripts:    initScripts,
+					AllowedDomains: allowedDomains,
 				})
 				defer server.Close()
 

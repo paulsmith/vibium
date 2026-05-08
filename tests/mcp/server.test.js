@@ -138,18 +138,19 @@ describe('MCP Server: Protocol', () => {
     assert.ok(response.result.capabilities.tools, 'Should have tools capability');
   });
 
-  test('tools/list returns all 85 browser tools', async () => {
+  test('tools/list returns all 87 browser tools', async () => {
     const response = await client.call('tools/list', {});
 
     assert.ok(response.result, 'Should have result');
     assert.ok(response.result.tools, 'Should have tools array');
-    assert.strictEqual(response.result.tools.length, 85, 'Should have 85 tools');
+    assert.strictEqual(response.result.tools.length, 87, 'Should have 87 tools');
 
     const toolNames = response.result.tools.map(t => t.name);
     const expectedTools = [
       'browser_start', 'browser_navigate', 'browser_click', 'browser_type',
       'browser_screenshot', 'browser_find', 'browser_evaluate', 'browser_stop',
       'browser_get_text', 'browser_get_url', 'browser_get_title',
+      'browser_console', 'browser_errors',
       'browser_get_html', 'browser_find_all', 'browser_wait',
       'browser_hover', 'browser_select', 'browser_scroll', 'browser_keys',
       'browser_new_page', 'browser_list_pages', 'browser_switch_page', 'browser_close_page',

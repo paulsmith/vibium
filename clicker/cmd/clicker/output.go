@@ -34,9 +34,24 @@ func printResult(result *agent.ToolsCallResult) {
 	// Human-readable: just print the text content
 	for _, c := range result.Content {
 		if c.Type == "text" && c.Text != "" {
-			fmt.Println(c.Text)
+			fmt.Println(formatTextOutput(c.Text))
 		}
 	}
+}
+
+func formatTextOutput(text string) string {
+	text = limitOutput(text)
+	if !contentBoundaries {
+		return text
+	}
+	return "----- BEGIN VIBIUM UNTRUSTED BROWSER OUTPUT -----\n" + text + "\n----- END VIBIUM UNTRUSTED BROWSER OUTPUT -----"
+}
+
+func limitOutput(text string) string {
+	if maxOutput <= 0 || len(text) <= maxOutput {
+		return text
+	}
+	return text[:maxOutput] + fmt.Sprintf("\n... output truncated to %d bytes", maxOutput)
 }
 
 // printError prints an error, respecting --json mode.
@@ -70,7 +85,7 @@ func printJSON(v interface{}) {
 func extractText(result *agent.ToolsCallResult) string {
 	for _, c := range result.Content {
 		if c.Type == "text" {
-			return c.Text
+			return limitOutput(c.Text)
 		}
 	}
 	return ""

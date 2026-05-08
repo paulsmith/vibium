@@ -10,10 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+	"github.com/vibium/clicker/internal/api"
 	"github.com/vibium/clicker/internal/bidi"
 	"github.com/vibium/clicker/internal/browser"
 	"github.com/vibium/clicker/internal/log"
-	"github.com/vibium/clicker/internal/api"
 )
 
 // Handlers manages browser session state and executes tool calls.
@@ -23,23 +24,122 @@ type Handlers struct {
 	conn           *bidi.Connection
 	screenshotDir  string
 	headless       bool
-	connectURL     string      // remote BiDi WebSocket URL (empty = local browser)
-	connectHeaders http.Header // headers for remote WebSocket connection
+	profileDir     string
+	extensions     []string
+	initScripts    []string
+	allowedDomains []string
+	connectURL     string            // remote BiDi WebSocket URL (empty = local browser)
+	connectHeaders http.Header       // headers for remote WebSocket connection
 	refMap         map[string]string // @e1 -> CSS selector
 	lastMap        string            // last map output (for diff)
 	recorder       *api.Recorder
 	downloadDir    string
 	lastElementBox *api.BoxInfo // stashed by AgentSession.SetLastElementBox via callback
-	activeContext  string         // last page context switched to or created
+	activeContext  string       // last page context switched to or created
+	pageLabels     map[string]string
+	consoleBuffer  []consoleEntry
+	errorBuffer    []pageErrorEntry
+	dialogBuffer   []dialogEntry
+	activityBuffer []activityEntry
+	networkBuffer  []networkEntry
+	routeIntercept string
+	routeRules     []networkRouteRule
+	harRecording   bool
+	cdpProfiler    *cdpProfilerSession
+}
+
+type cdpProfilerSession struct {
+	conn *websocket.Conn
+	id   int
+}
+
+type consoleEntry struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type pageErrorEntry struct {
+	Message string `json:"message"`
+}
+
+type dialogEntry struct {
+	Type         string `json:"type"`
+	Message      string `json:"message"`
+	DefaultValue string `json:"defaultValue,omitempty"`
+	Warning      string `json:"warning,omitempty"`
+	Time         string `json:"time"`
+}
+
+type activityEntry struct {
+	Time   string `json:"time"`
+	Tool   string `json:"tool"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+type networkEntry struct {
+	Event           string      `json:"event"`
+	RequestID       string      `json:"requestId,omitempty"`
+	URL             string      `json:"url,omitempty"`
+	Method          string      `json:"method,omitempty"`
+	Type            string      `json:"type,omitempty"`
+	Status          int         `json:"status,omitempty"`
+	Time            string      `json:"time"`
+	RequestHeaders  []harHeader `json:"requestHeaders,omitempty"`
+	ResponseHeaders []harHeader `json:"responseHeaders,omitempty"`
+	RequestBody     string      `json:"requestBody,omitempty"`
+	ResponseBody    string      `json:"responseBody,omitempty"`
+	ResponseMime    string      `json:"responseMime,omitempty"`
+}
+
+type harHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type networkRouteRule struct {
+	Pattern     string            `json:"pattern"`
+	Action      string            `json:"action"`
+	Body        string            `json:"body,omitempty"`
+	Status      int               `json:"status,omitempty"`
+	ContentType string            `json:"contentType,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+}
+
+type harBodyCapture struct {
+	URL          string `json:"url"`
+	Method       string `json:"method"`
+	RequestBody  string `json:"requestBody,omitempty"`
+	ResponseBody string `json:"responseBody,omitempty"`
+	ResponseMime string `json:"responseMime,omitempty"`
+}
+
+type pageDetail struct {
+	Index       int    `json:"index"`
+	Context     string `json:"context"`
+	UserContext string `json:"userContext,omitempty"`
+	Label       string `json:"label,omitempty"`
+	URL         string `json:"url"`
+	Active      bool   `json:"active"`
+}
+
+type deviceMetadata struct {
+	UserAgent string
+	IsMobile  bool
+	HasTouch  bool
 }
 
 // NewHandlers creates a new Handlers instance.
 // screenshotDir specifies where screenshots are saved. If empty, file saving is disabled.
 // headless controls whether the browser is launched in headless mode.
-func NewHandlers(screenshotDir string, headless bool, connectURL string, connectHeaders http.Header) *Handlers {
+func NewHandlers(screenshotDir string, headless bool, connectURL string, connectHeaders http.Header, profileDir string, extensions []string, initScripts []string, allowedDomains []string) *Handlers {
 	return &Handlers{
 		screenshotDir:  screenshotDir,
 		headless:       headless,
+		profileDir:     profileDir,
+		extensions:     extensions,
+		initScripts:    initScripts,
+		allowedDomains: allowedDomains,
 		connectURL:     connectURL,
 		connectHeaders: connectHeaders,
 	}
@@ -83,6 +183,7 @@ func (h *Handlers) Call(name string, args map[string]interface{}) (*ToolsCallRes
 	}
 
 	result, err := h.dispatch(name, args)
+	h.recordActivity(name, err)
 
 	endTime := time.Now()
 
@@ -100,6 +201,24 @@ func (h *Handlers) Call(name string, args map[string]interface{}) (*ToolsCallRes
 	}
 
 	return result, err
+}
+
+func (h *Handlers) recordActivity(name string, err error) {
+	status := "ok"
+	errorText := ""
+	if err != nil {
+		status = "error"
+		errorText = err.Error()
+	}
+	h.activityBuffer = append(h.activityBuffer, activityEntry{
+		Time:   time.Now().Format(time.RFC3339Nano),
+		Tool:   name,
+		Status: status,
+		Error:  errorText,
+	})
+	if len(h.activityBuffer) > 200 {
+		h.activityBuffer = h.activityBuffer[len(h.activityBuffer)-200:]
+	}
 }
 
 // dispatch routes a tool call to the appropriate handler method.
@@ -127,6 +246,28 @@ func (h *Handlers) dispatch(name string, args map[string]interface{}) (*ToolsCal
 		return h.browserGetURL(args)
 	case "browser_get_title":
 		return h.browserGetTitle(args)
+	case "browser_console":
+		return h.browserConsole(args)
+	case "browser_errors":
+		return h.browserErrors(args)
+	case "browser_vitals":
+		return h.browserVitals(args)
+	case "browser_react_tree":
+		return h.browserReactTree(args)
+	case "browser_react_inspect":
+		return h.browserReactInspect(args)
+	case "browser_react_renders_start":
+		return h.browserReactRendersStart(args)
+	case "browser_react_renders_stop":
+		return h.browserReactRendersStop(args)
+	case "browser_react_suspense":
+		return h.browserReactSuspense(args)
+	case "browser_profiler_start":
+		return h.browserProfilerStart(args)
+	case "browser_profiler_stop":
+		return h.browserProfilerStop(args)
+	case "browser_inspect":
+		return h.browserInspect(args)
 	case "browser_get_html":
 		return h.browserGetHTML(args)
 	case "browser_find_all":
@@ -141,10 +282,44 @@ func (h *Handlers) dispatch(name string, args map[string]interface{}) (*ToolsCal
 		return h.browserScroll(args)
 	case "browser_keys":
 		return h.browserKeys(args)
+	case "browser_key_down":
+		return h.browserKeyDown(args)
+	case "browser_key_up":
+		return h.browserKeyUp(args)
+	case "browser_keyboard_type":
+		return h.browserKeyboardType(args)
+	case "browser_insert_text":
+		return h.browserInsertText(args)
+	case "browser_clipboard_read":
+		return h.browserClipboardRead(args)
+	case "browser_clipboard_write":
+		return h.browserClipboardWrite(args)
+	case "browser_clipboard_copy":
+		return h.browserClipboardCopy(args)
+	case "browser_clipboard_paste":
+		return h.browserClipboardPaste(args)
+	case "browser_network_requests":
+		return h.browserNetworkRequests(args)
+	case "browser_network_route":
+		return h.browserNetworkRoute(args)
+	case "browser_network_unroute":
+		return h.browserNetworkUnroute(args)
+	case "browser_network_routes":
+		return h.browserNetworkRoutes(args)
+	case "browser_network_har_start":
+		return h.browserNetworkHARStart(args)
+	case "browser_network_har_stop":
+		return h.browserNetworkHARStop(args)
+	case "browser_add_init_script":
+		return h.browserAddInitScript(args)
+	case "browser_remove_init_script":
+		return h.browserRemoveInitScript(args)
 	case "browser_new_page":
 		return h.browserNewPage(args)
 	case "browser_list_pages":
 		return h.browserListPages(args)
+	case "browser_pages_detail":
+		return h.browserPagesDetail(args)
 	case "browser_switch_page":
 		return h.browserSwitchPage(args)
 	case "browser_close_page":
@@ -221,6 +396,10 @@ func (h *Handlers) dispatch(name string, args map[string]interface{}) (*ToolsCal
 		return h.browserDialogAccept(args)
 	case "browser_dialog_dismiss":
 		return h.browserDialogDismiss(args)
+	case "browser_dialog_pending":
+		return h.browserDialogPending(args)
+	case "browser_activity":
+		return h.browserActivity(args)
 	case "browser_get_cookies":
 		return h.browserGetCookies(args)
 	case "browser_set_cookie":
@@ -593,6 +772,24 @@ func (h *Handlers) browserLaunch(args map[string]interface{}) (*ToolsCallResult,
 		}
 		h.conn = conn
 		h.client = client
+		if err := h.enableEventBuffering(); err != nil {
+			conn.Close()
+			h.conn = nil
+			h.client = nil
+			return nil, fmt.Errorf("failed to subscribe to browser events: %w", err)
+		}
+		if err := h.installStartupInitScripts(); err != nil {
+			conn.Close()
+			h.conn = nil
+			h.client = nil
+			return nil, err
+		}
+		if err := h.installDomainGuard(); err != nil {
+			conn.Close()
+			h.conn = nil
+			h.client = nil
+			return nil, err
+		}
 
 		return &ToolsCallResult{
 			Content: []Content{{
@@ -609,7 +806,11 @@ func (h *Handlers) browserLaunch(args map[string]interface{}) (*ToolsCallResult,
 	}
 
 	// Launch browser
-	launchResult, err := browser.Launch(browser.LaunchOptions{Headless: useHeadless})
+	launchResult, err := browser.Launch(browser.LaunchOptions{
+		Headless:   useHeadless,
+		ProfileDir: h.profileDir,
+		Extensions: h.extensions,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to launch browser: %w", err)
 	}
@@ -629,6 +830,27 @@ func (h *Handlers) browserLaunch(args map[string]interface{}) (*ToolsCallResult,
 	h.launchResult = launchResult
 	h.conn = conn
 	h.client = bidi.NewClient(conn)
+	if err := h.enableEventBuffering(); err != nil {
+		launchResult.Close()
+		h.launchResult = nil
+		h.conn = nil
+		h.client = nil
+		return nil, fmt.Errorf("failed to subscribe to browser events: %w", err)
+	}
+	if err := h.installStartupInitScripts(); err != nil {
+		launchResult.Close()
+		h.launchResult = nil
+		h.conn = nil
+		h.client = nil
+		return nil, err
+	}
+	if err := h.installDomainGuard(); err != nil {
+		launchResult.Close()
+		h.launchResult = nil
+		h.conn = nil
+		h.client = nil
+		return nil, err
+	}
 
 	return &ToolsCallResult{
 		Content: []Content{{
@@ -636,6 +858,45 @@ func (h *Handlers) browserLaunch(args map[string]interface{}) (*ToolsCallResult,
 			Text: fmt.Sprintf("Browser launched (headless: %v)", useHeadless),
 		}},
 	}, nil
+}
+
+func (h *Handlers) installStartupInitScripts() error {
+	for _, path := range h.initScripts {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("failed to read init script %s: %w", path, err)
+		}
+		if _, err := h.browserAddInitScript(map[string]interface{}{"script": string(data), "userContext": "default"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *Handlers) installDomainGuard() error {
+	if len(h.allowedDomains) == 0 || h.routeIntercept != "" {
+		return nil
+	}
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return err
+	}
+	msg, err := h.client.SendCommand("network.addIntercept", map[string]interface{}{
+		"phases":   []string{"beforeRequestSent"},
+		"contexts": []interface{}{ctx},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to add domain guard intercept: %w", err)
+	}
+	var result struct {
+		Intercept string `json:"intercept"`
+	}
+	if err := json.Unmarshal(msg.Result, &result); err != nil {
+		return fmt.Errorf("failed to parse domain guard intercept: %w", err)
+	}
+	h.routeIntercept = result.Intercept
+	return nil
 }
 
 // browserNavigate navigates to a URL.
@@ -647,6 +908,9 @@ func (h *Handlers) browserNavigate(args map[string]interface{}) (*ToolsCallResul
 	url, ok := args["url"].(string)
 	if !ok || url == "" {
 		return nil, fmt.Errorf("url is required")
+	}
+	if !h.isURLAllowed(url) {
+		return nil, fmt.Errorf("navigation blocked by allowed-domain policy: %s", url)
 	}
 
 	s := h.newSession()
@@ -1204,6 +1468,7 @@ func (h *Handlers) browserNewPage(args map[string]interface{}) (*ToolsCallResult
 	}
 
 	url, _ := args["url"].(string)
+	label, _ := args["label"].(string)
 
 	s := h.newSession()
 	contextID, err := api.NewPage(s, url)
@@ -1215,10 +1480,19 @@ func (h *Handlers) browserNewPage(args map[string]interface{}) (*ToolsCallResult
 		return nil, fmt.Errorf("failed to activate new page: %w", err)
 	}
 	h.activeContext = contextID
+	if label != "" {
+		if h.pageLabels == nil {
+			h.pageLabels = make(map[string]string)
+		}
+		h.pageLabels[label] = contextID
+	}
 
 	msg := "New page opened"
 	if url != "" {
 		msg = fmt.Sprintf("New page opened and navigated to %s", url)
+	}
+	if label != "" {
+		msg += fmt.Sprintf(" (label: %s)", label)
 	}
 
 	return &ToolsCallResult{
@@ -1243,7 +1517,12 @@ func (h *Handlers) browserListPages(args map[string]interface{}) (*ToolsCallResu
 
 	var text string
 	for i, page := range pages {
-		text += fmt.Sprintf("[%d] %s\n", i, page.URL)
+		label := h.labelForContext(page.Context)
+		if label != "" {
+			text += fmt.Sprintf("[%d] [%s] %s\n", i, label, page.URL)
+		} else {
+			text += fmt.Sprintf("[%d] %s\n", i, page.URL)
+		}
 	}
 	if text == "" {
 		text = "No pages open"
@@ -1255,6 +1534,34 @@ func (h *Handlers) browserListPages(args map[string]interface{}) (*ToolsCallResu
 			Text: text,
 		}},
 	}, nil
+}
+
+func (h *Handlers) browserPagesDetail(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	s := h.newSession()
+	pages, err := api.ListPages(s)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pages: %w", err)
+	}
+	active := h.activeContext
+	if active == "" {
+		active, _ = s.GetContextID()
+	}
+	details := make([]pageDetail, 0, len(pages))
+	for i, page := range pages {
+		details = append(details, pageDetail{
+			Index:       i,
+			Context:     page.Context,
+			UserContext: page.UserContext,
+			Label:       h.labelForContext(page.Context),
+			URL:         page.URL,
+			Active:      page.Context == active,
+		})
+	}
+	data, _ := json.MarshalIndent(details, "", "  ")
+	return textResult(string(data)), nil
 }
 
 // browserSwitchPage switches to a page by index or URL substring.
@@ -1278,8 +1585,25 @@ func (h *Handlers) browserSwitchPage(args map[string]interface{}) (*ToolsCallRes
 			return nil, fmt.Errorf("page index %d out of range (0-%d)", i, len(pages)-1)
 		}
 		contextID = pages[i].Context
+	} else if label, ok := args["label"].(string); ok && label != "" {
+		contextID = h.pageLabels[label]
+		if contextID == "" {
+			url, hasURLFallback := args["url"].(string)
+			if hasURLFallback && url != "" {
+				for _, page := range pages {
+					if strings.Contains(page.URL, url) {
+						contextID = page.Context
+						break
+					}
+				}
+				if contextID == "" {
+					return nil, fmt.Errorf("no page label or URL matching %q", label)
+				}
+			} else {
+				return nil, fmt.Errorf("no page label %q", label)
+			}
+		}
 	} else if url, ok := args["url"].(string); ok && url != "" {
-		// Search by URL substring
 		for _, page := range pages {
 			if strings.Contains(page.URL, url) {
 				contextID = page.Context
@@ -1290,7 +1614,11 @@ func (h *Handlers) browserSwitchPage(args map[string]interface{}) (*ToolsCallRes
 			return nil, fmt.Errorf("no page matching URL %q", url)
 		}
 	} else {
-		return nil, fmt.Errorf("index or url is required")
+		return nil, fmt.Errorf("index, label, or url is required")
+	}
+
+	if contextID == "" {
+		return nil, fmt.Errorf("no matching page")
 	}
 
 	if err := api.SwitchPage(s, contextID); err != nil {
@@ -1304,6 +1632,15 @@ func (h *Handlers) browserSwitchPage(args map[string]interface{}) (*ToolsCallRes
 			Text: fmt.Sprintf("Switched to page: %s", contextID),
 		}},
 	}, nil
+}
+
+func (h *Handlers) labelForContext(contextID string) string {
+	for label, ctx := range h.pageLabels {
+		if ctx == contextID {
+			return label
+		}
+	}
+	return ""
 }
 
 // browserClosePage closes a page by index (default: current page).
@@ -1387,7 +1724,6 @@ func (h *Handlers) browserA11yTree(args map[string]interface{}) (*ToolsCallResul
 		}},
 	}, nil
 }
-
 
 // browserHover moves the mouse over an element.
 func (h *Handlers) browserHover(args map[string]interface{}) (*ToolsCallResult, error) {
@@ -1542,6 +1878,1096 @@ func (h *Handlers) browserKeys(args map[string]interface{}) (*ToolsCallResult, e
 			Text: fmt.Sprintf("Pressed keys: %s", keys),
 		}},
 	}, nil
+}
+
+func (h *Handlers) browserKeyDown(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	key, ok := args["key"].(string)
+	if !ok || key == "" {
+		return nil, fmt.Errorf("key is required")
+	}
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return nil, err
+	}
+	if err := api.KeyDown(s, ctx, key); err != nil {
+		return nil, fmt.Errorf("failed to key down: %w", err)
+	}
+	return textResult(fmt.Sprintf("Key down: %s", key)), nil
+}
+
+func (h *Handlers) browserKeyUp(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	key, ok := args["key"].(string)
+	if !ok || key == "" {
+		return nil, fmt.Errorf("key is required")
+	}
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return nil, err
+	}
+	if err := api.KeyUp(s, ctx, key); err != nil {
+		return nil, fmt.Errorf("failed to key up: %w", err)
+	}
+	return textResult(fmt.Sprintf("Key up: %s", key)), nil
+}
+
+func (h *Handlers) browserKeyboardType(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, ok := args["text"].(string)
+	if !ok {
+		return nil, fmt.Errorf("text is required")
+	}
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return nil, err
+	}
+	if err := api.TypeText(s, ctx, text); err != nil {
+		return nil, fmt.Errorf("failed to type text: %w", err)
+	}
+	return textResult(fmt.Sprintf("Typed text: %s", text)), nil
+}
+
+func (h *Handlers) browserInsertText(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, ok := args["text"].(string)
+	if !ok {
+		return nil, fmt.Errorf("text is required")
+	}
+	if _, err := h.callStringScript(`(text) => {
+		const el = document.activeElement;
+		if (!el) return "no active element";
+		const value = String(el.value || el.textContent || "");
+		const start = typeof el.selectionStart === "number" ? el.selectionStart : value.length;
+		const end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+		if ("value" in el) {
+			const before = new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: text, inputType: "insertText" });
+			if (!el.dispatchEvent(before)) return "beforeinput canceled";
+			el.value = value.slice(0, start) + text + value.slice(end);
+			el.selectionStart = el.selectionEnd = start + text.length;
+			el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+			el.dispatchEvent(new Event("change", { bubbles: true }));
+		} else {
+			document.execCommand("insertText", false, text);
+		}
+		return "ok";
+	}`, []map[string]interface{}{{"type": "string", "value": text}}); err != nil {
+		return nil, fmt.Errorf("failed to insert text: %w", err)
+	}
+	return textResult(fmt.Sprintf("Inserted text: %s", text)), nil
+}
+
+func (h *Handlers) browserAddInitScript(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	script, ok := args["script"].(string)
+	if !ok || script == "" {
+		return nil, fmt.Errorf("script is required")
+	}
+	userContext, _ := args["userContext"].(string)
+	if userContext == "" {
+		userContext = "default"
+	}
+	wrappedScript := fmt.Sprintf("() => { %s }", script)
+	params := map[string]interface{}{
+		"functionDeclaration": wrappedScript,
+	}
+	if userContext != "default" {
+		params["userContexts"] = []string{userContext}
+	}
+	msg, err := h.client.SendCommand("script.addPreloadScript", params)
+	if err != nil {
+		return nil, fmt.Errorf("failed to add init script: %w", err)
+	}
+	var result struct {
+		Script string `json:"script"`
+	}
+	if err := json.Unmarshal(msg.Result, &result); err != nil {
+		return nil, fmt.Errorf("failed to parse init script response: %w", err)
+	}
+	return textResult(result.Script), nil
+}
+
+func (h *Handlers) browserRemoveInitScript(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	scriptID, ok := args["script"].(string)
+	if !ok || scriptID == "" {
+		return nil, fmt.Errorf("script is required")
+	}
+	if _, err := h.client.SendCommand("script.removePreloadScript", map[string]interface{}{"script": scriptID}); err != nil {
+		return nil, fmt.Errorf("failed to remove init script: %w", err)
+	}
+	return textResult(fmt.Sprintf("Removed init script: %s", scriptID)), nil
+}
+
+func (h *Handlers) browserClipboardRead(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(`async () => {
+		return await navigator.clipboard.readText();
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read clipboard: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserClipboardWrite(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, ok := args["text"].(string)
+	if !ok {
+		return nil, fmt.Errorf("text is required")
+	}
+	if _, err := h.callStringScript(`async (text) => {
+		await navigator.clipboard.writeText(text);
+		return "ok";
+	}`, []map[string]interface{}{{"type": "string", "value": text}}); err != nil {
+		return nil, fmt.Errorf("failed to write clipboard: %w", err)
+	}
+	return textResult("Clipboard written"), nil
+}
+
+func (h *Handlers) browserClipboardCopy(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if _, err := h.callStringScript(`() => {
+		const ok = document.execCommand("copy");
+		return ok ? "ok" : "copy command failed";
+	}`, nil); err != nil {
+		return nil, fmt.Errorf("failed to copy selected text: %w", err)
+	}
+	return textResult("Copied selected text"), nil
+}
+
+func (h *Handlers) browserClipboardPaste(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, _ := args["text"].(string)
+	if text == "" {
+		var err error
+		text, err = h.callStringScript(`async () => {
+			return await navigator.clipboard.readText();
+		}`, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read clipboard: %w", err)
+		}
+	}
+	if _, err := h.callStringScript(`(text) => {
+		const el = document.activeElement;
+		if (!el) return "no active element";
+		const start = typeof el.selectionStart === "number" ? el.selectionStart : String(el.value || el.textContent || "").length;
+		const end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+		if ("value" in el) {
+			el.value = String(el.value || "").slice(0, start) + text + String(el.value || "").slice(end);
+			el.selectionStart = el.selectionEnd = start + text.length;
+			el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertFromPaste" }));
+			el.dispatchEvent(new Event("change", { bubbles: true }));
+		} else {
+			document.execCommand("insertText", false, text);
+		}
+		return "ok";
+	}`, []map[string]interface{}{{"type": "string", "value": text}}); err != nil {
+		return nil, fmt.Errorf("failed to paste clipboard text: %w", err)
+	}
+	return textResult("Pasted clipboard text"), nil
+}
+
+func (h *Handlers) browserNetworkRequests(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	_ = h.drainEvents()
+
+	filter, _ := args["filter"].(string)
+	method, _ := args["method"].(string)
+	typ, _ := args["type"].(string)
+	clear, _ := args["clear"].(bool)
+	status := 0
+	if v, ok := args["status"].(float64); ok {
+		status = int(v)
+	}
+
+	var out []networkEntry
+	for _, entry := range h.networkBuffer {
+		if filter != "" && !strings.Contains(entry.URL, filter) {
+			continue
+		}
+		if method != "" && !strings.EqualFold(entry.Method, method) {
+			continue
+		}
+		if typ != "" && !strings.EqualFold(entry.Type, typ) {
+			continue
+		}
+		if status != 0 && entry.Status != status {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if clear {
+		h.networkBuffer = nil
+	}
+	data, _ := json.MarshalIndent(out, "", "  ")
+	return textResult(string(data)), nil
+}
+
+func (h *Handlers) browserNetworkRoute(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	pattern, _ := args["pattern"].(string)
+	if pattern == "" {
+		return nil, fmt.Errorf("pattern is required")
+	}
+	action, _ := args["action"].(string)
+	if action == "" {
+		action = "continue"
+	}
+	if action != "continue" && action != "abort" && action != "fulfill" {
+		return nil, fmt.Errorf("invalid action %q", action)
+	}
+	if h.routeIntercept == "" {
+		s := h.newSession()
+		ctx, err := s.GetContextID()
+		if err != nil {
+			return nil, err
+		}
+		msg, err := h.client.SendCommand("network.addIntercept", map[string]interface{}{
+			"phases":   []string{"beforeRequestSent"},
+			"contexts": []interface{}{ctx},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to add network intercept: %w", err)
+		}
+		var result struct {
+			Intercept string `json:"intercept"`
+		}
+		if err := json.Unmarshal(msg.Result, &result); err != nil {
+			return nil, fmt.Errorf("failed to parse intercept response: %w", err)
+		}
+		h.routeIntercept = result.Intercept
+	}
+	status := 200
+	if v, ok := args["status"].(float64); ok {
+		status = int(v)
+	}
+	headers := map[string]string{}
+	if raw, ok := args["headers"].(map[string]interface{}); ok {
+		for k, v := range raw {
+			headers[k] = fmt.Sprintf("%v", v)
+		}
+	}
+	rule := networkRouteRule{
+		Pattern:     pattern,
+		Action:      action,
+		Body:        stringArg(args, "body"),
+		Status:      status,
+		ContentType: stringArg(args, "contentType"),
+		Headers:     headers,
+	}
+	h.routeRules = append(h.routeRules, rule)
+	return textResult(fmt.Sprintf("Route added: %s -> %s", pattern, action)), nil
+}
+
+func (h *Handlers) browserNetworkUnroute(args map[string]interface{}) (*ToolsCallResult, error) {
+	pattern, _ := args["pattern"].(string)
+	if pattern == "" {
+		h.routeRules = nil
+	} else {
+		filtered := h.routeRules[:0]
+		for _, rule := range h.routeRules {
+			if rule.Pattern != pattern {
+				filtered = append(filtered, rule)
+			}
+		}
+		h.routeRules = filtered
+	}
+	if len(h.routeRules) == 0 && len(h.allowedDomains) == 0 && h.routeIntercept != "" && h.client != nil {
+		_, _ = h.client.SendCommand("network.removeIntercept", map[string]interface{}{"intercept": h.routeIntercept})
+		h.routeIntercept = ""
+	}
+	return textResult("Routes updated"), nil
+}
+
+func (h *Handlers) browserNetworkRoutes(args map[string]interface{}) (*ToolsCallResult, error) {
+	data, _ := json.MarshalIndent(h.routeRules, "", "  ")
+	return textResult(string(data)), nil
+}
+
+func (h *Handlers) browserNetworkHARStart(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	h.networkBuffer = nil
+	h.harRecording = true
+	if err := h.installHARBodyCapture(); err != nil {
+		return nil, fmt.Errorf("failed to install HAR body capture: %w", err)
+	}
+	return textResult("HAR recording started"), nil
+}
+
+func (h *Handlers) browserNetworkHARStop(args map[string]interface{}) (*ToolsCallResult, error) {
+	h.harRecording = false
+	_ = h.collectHARBodyCapture()
+	path, _ := args["path"].(string)
+	if path == "" {
+		path = "network.har"
+	}
+	data, err := json.MarshalIndent(buildHAR(h.networkBuffer), "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return nil, fmt.Errorf("failed to write HAR: %w", err)
+	}
+	return textResult(fmt.Sprintf("HAR saved to %s", path)), nil
+}
+
+func (h *Handlers) installHARBodyCapture() error {
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return err
+	}
+	if _, err := h.browserAddInitScript(map[string]interface{}{"script": harBodyCaptureScript, "userContext": "default"}); err != nil {
+		return err
+	}
+	_, err = api.CallScript(s, ctx, "() => { "+harBodyCaptureScript+"; return true; }", []map[string]interface{}{})
+	return err
+}
+
+func (h *Handlers) collectHARBodyCapture() error {
+	if h.client == nil {
+		return nil
+	}
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return err
+	}
+	raw, err := api.EvalSimpleScript(s, ctx, `() => JSON.stringify(window.__VIBIUM_HAR_BODIES__ || [])`)
+	if err != nil {
+		return err
+	}
+	var captures []harBodyCapture
+	if err := json.Unmarshal([]byte(raw), &captures); err != nil {
+		return err
+	}
+	for _, capture := range captures {
+		for i := range h.networkBuffer {
+			entry := &h.networkBuffer[i]
+			if entry.URL != capture.URL {
+				continue
+			}
+			if capture.Method != "" && entry.Method != "" && !strings.EqualFold(entry.Method, capture.Method) {
+				continue
+			}
+			if capture.RequestBody != "" && entry.RequestBody == "" {
+				entry.RequestBody = capture.RequestBody
+			}
+			if capture.ResponseBody != "" && entry.ResponseBody == "" {
+				entry.ResponseBody = capture.ResponseBody
+				entry.ResponseMime = capture.ResponseMime
+			}
+		}
+	}
+	return nil
+}
+
+const harBodyCaptureScript = `
+(() => {
+  if (window.__VIBIUM_HAR_CAPTURE_INSTALLED__) return;
+  window.__VIBIUM_HAR_CAPTURE_INSTALLED__ = true;
+  const limit = 65536;
+  const clip = (value) => {
+    if (value == null) return "";
+    if (typeof value !== "string") {
+      try { value = JSON.stringify(value); } catch (_) { value = String(value); }
+    }
+    return value.length > limit ? value.slice(0, limit) : value;
+  };
+  const remember = (entry) => {
+    try {
+      const list = window.__VIBIUM_HAR_BODIES__ || [];
+      list.push(entry);
+      window.__VIBIUM_HAR_BODIES__ = list.slice(-200);
+    } catch (_) {}
+  };
+  const requestInfo = (input, init) => {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    let requestBody = "";
+    if (init && "body" in init) requestBody = clip(init.body);
+    return { url, method, requestBody };
+  };
+  if (typeof fetch === "function") {
+    const originalFetch = fetch.bind(window);
+    window.fetch = async function(input, init) {
+      const info = requestInfo(input, init || {});
+      const response = await originalFetch(input, init);
+      const entry = { url: response.url || info.url, method: info.method, requestBody: info.requestBody, responseMime: response.headers.get("content-type") || "" };
+      try {
+        entry.responseBody = clip(await response.clone().text());
+      } catch (_) {}
+      remember(entry);
+      return response;
+    };
+  }
+  if (typeof XMLHttpRequest === "function") {
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+      this.__vibiumHar = { method: String(method || "GET").toUpperCase(), url: String(url || "") };
+      return originalOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function(body) {
+      const info = this.__vibiumHar || {};
+      info.requestBody = clip(body);
+      this.addEventListener("loadend", () => {
+        const entry = { url: this.responseURL || info.url || "", method: info.method || "GET", requestBody: info.requestBody || "", responseMime: this.getResponseHeader("content-type") || "" };
+        try {
+          if (typeof this.responseText === "string") entry.responseBody = clip(this.responseText);
+        } catch (_) {}
+        remember(entry);
+      });
+      return originalSend.apply(this, arguments);
+    };
+  }
+})();
+`
+
+func (h *Handlers) handleRouteEvent(requestID, url string) {
+	if requestID == "" {
+		return
+	}
+	if !h.isURLAllowed(url) {
+		_ = h.client.SendCommandNoWait("network.failRequest", map[string]interface{}{"request": requestID})
+		return
+	}
+	for _, rule := range h.routeRules {
+		if !matchURLPattern(rule.Pattern, url) {
+			continue
+		}
+		switch rule.Action {
+		case "abort":
+			_ = h.client.SendCommandNoWait("network.failRequest", map[string]interface{}{"request": requestID})
+		case "fulfill":
+			params := map[string]interface{}{
+				"request":    requestID,
+				"statusCode": rule.Status,
+			}
+			if rule.Body != "" {
+				params["body"] = map[string]interface{}{"type": "string", "value": rule.Body}
+			}
+			headers := map[string]interface{}{}
+			for k, v := range rule.Headers {
+				headers[k] = v
+			}
+			if rule.ContentType != "" {
+				headers["Content-Type"] = rule.ContentType
+			}
+			if len(headers) > 0 {
+				params["headers"] = convertHeadersToBidiLocal(headers)
+			}
+			_ = h.client.SendCommandNoWait("network.provideResponse", params)
+		default:
+			_ = h.client.SendCommandNoWait("network.continueRequest", map[string]interface{}{"request": requestID})
+		}
+		return
+	}
+	_ = h.client.SendCommandNoWait("network.continueRequest", map[string]interface{}{"request": requestID})
+}
+
+func (h *Handlers) browserVitals(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(`() => {
+		const nav = performance.getEntriesByType("navigation")[0];
+		const paints = Object.fromEntries(performance.getEntriesByType("paint").map(p => [p.name, Math.round(p.startTime)]));
+		const resources = performance.getEntriesByType("resource");
+		const lcpEntries = performance.getEntriesByType("largest-contentful-paint");
+		const clsEntries = performance.getEntriesByType("layout-shift").filter(e => !e.hadRecentInput);
+		const eventEntries = performance.getEntriesByType("event")
+			.filter(e => e.duration > 0)
+			.sort((a, b) => b.duration - a.duration);
+		const hydrationEntries = performance.getEntriesByType("measure")
+			.concat(performance.getEntriesByType("mark"))
+			.filter(e => /hydration|hydrate/i.test(e.name));
+		const result = {
+			url: location.href,
+			ttfb: nav ? Math.round(nav.responseStart - nav.requestStart) : null,
+			domContentLoaded: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+			load: nav ? Math.round(nav.loadEventEnd) : null,
+			fcp: paints["first-contentful-paint"] ?? null,
+			lcp: lcpEntries.length ? Math.round(lcpEntries[lcpEntries.length - 1].startTime) : null,
+			cls: clsEntries.reduce((sum, e) => sum + e.value, 0),
+			inp: eventEntries.length ? Math.round(eventEntries[0].duration) : null,
+			reactHydration: hydrationEntries.map((entry) => ({
+				name: entry.name,
+				startTime: Math.round(entry.startTime),
+				duration: Math.round(entry.duration || 0)
+			})),
+			resourceCount: resources.length,
+			transferSize: resources.reduce((sum, r) => sum + (r.transferSize || 0), 0)
+		};
+		return JSON.stringify(result, null, 2);
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to collect vitals: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserReactTree(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(reactTreeScript(false), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect React tree: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserReactInspect(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	id, _ := args["fiberId"].(string)
+	if id == "" {
+		return nil, fmt.Errorf("fiberId is required")
+	}
+	text, err := h.callStringScript(`(id) => {
+		const fibers = window.__vibiumReactFibers;
+		if (!fibers || !fibers[id]) {
+			return JSON.stringify({error: "fiber not found; run react tree first"}, null, 2);
+		}
+		const fiber = fibers[id];
+		const clean = (value) => {
+			try {
+				return JSON.parse(JSON.stringify(value, (key, val) => {
+					if (key === "_owner" || key === "children" || key === "ref") return undefined;
+					if (typeof val === "function") return "[Function " + (val.name || "anonymous") + "]";
+					if (typeof val === "symbol") return String(val);
+					if (val && typeof val === "object" && val.nodeType) return "[" + val.nodeName + "]";
+					return val;
+				}));
+			} catch {
+				return String(value);
+			}
+		};
+		const name = fiber.elementType?.displayName || fiber.type?.displayName || fiber.elementType?.name || fiber.type?.name || fiber.type || "Anonymous";
+		return JSON.stringify({
+			id,
+			name: String(name),
+			tag: fiber.tag,
+			key: fiber.key,
+			props: clean(fiber.memoizedProps),
+			state: clean(fiber.memoizedState)
+		}, null, 2);
+	}`, []map[string]interface{}{{"type": "string", "value": id}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect React fiber: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserReactRendersStart(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(`() => {
+		const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+		if (!hook) return JSON.stringify({error: "React DevTools hook not found"}, null, 2);
+		if (hook.__vibiumRenderTracker?.active) {
+			return JSON.stringify({status: "already running"}, null, 2);
+		}
+		const tracker = {
+			active: true,
+			startedAt: new Date().toISOString(),
+			commits: [],
+			original: hook.onCommitFiberRoot
+		};
+		hook.onCommitFiberRoot = function(rendererID, root, priorityLevel, didError) {
+			tracker.commits.push({
+				time: new Date().toISOString(),
+				rendererID,
+				didError: Boolean(didError),
+				component: root?.current ? String(root.current.elementType?.name || root.current.type?.name || root.current.type || "Root") : "Root"
+			});
+			if (typeof tracker.original === "function") {
+				return tracker.original.apply(this, arguments);
+			}
+		};
+		hook.__vibiumRenderTracker = tracker;
+		return JSON.stringify({startedAt: tracker.startedAt}, null, 2);
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start React render tracking: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserReactRendersStop(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(`() => {
+		const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+		const tracker = hook?.__vibiumRenderTracker;
+		if (!hook || !tracker) return JSON.stringify({error: "React render tracking is not running"}, null, 2);
+		hook.onCommitFiberRoot = tracker.original;
+		delete hook.__vibiumRenderTracker;
+		return JSON.stringify({
+			startedAt: tracker.startedAt,
+			stoppedAt: new Date().toISOString(),
+			commitCount: tracker.commits.length,
+			commits: tracker.commits
+		}, null, 2);
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stop React render tracking: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserReactSuspense(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	text, err := h.callStringScript(reactTreeScript(true), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect React suspense boundaries: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func reactTreeScript(suspenseOnly bool) string {
+	filter := "false"
+	if suspenseOnly {
+		filter = "true"
+	}
+	return `() => {
+		const hook = window.__REACT_DEVTOOLS_GLOBAL_HOOK__;
+		const roots = [];
+		const fiberById = {};
+		let nextId = 1;
+		const nameOf = (fiber) => {
+			const raw = fiber.elementType?.displayName || fiber.type?.displayName || fiber.elementType?.name || fiber.type?.name || fiber.type;
+			if (typeof raw === "string") return raw;
+			if (typeof raw === "function") return raw.name || "Anonymous";
+			if (typeof raw === "symbol") return String(raw);
+			return fiber.tag === 3 ? "Root" : "Anonymous";
+		};
+		const visit = (fiber, depth, out) => {
+			if (!fiber) return;
+			const isSuspense = fiber.tag === 13 || nameOf(fiber) === "Suspense";
+			const include = !` + filter + ` || isSuspense;
+			const id = "r" + nextId++;
+			fiberById[id] = fiber;
+			if (include) {
+				out.push({
+					id,
+					name: nameOf(fiber),
+					tag: fiber.tag,
+					depth,
+					key: fiber.key || undefined,
+					suspense: isSuspense,
+					pending: Boolean(fiber.memoizedState)
+				});
+			}
+			let child = fiber.child;
+			while (child) {
+				visit(child, depth + 1, out);
+				child = child.sibling;
+			}
+		};
+		if (hook) {
+			const rootSets = hook.getFiberRoots
+				? Array.from(hook.renderers.keys()).map((id) => hook.getFiberRoots(id))
+				: Array.from(hook._fiberRoots?.values?.() || []);
+			for (const set of rootSets) {
+				for (const root of set || []) {
+					const entries = [];
+					visit(root.current || root, 0, entries);
+					roots.push(entries);
+				}
+			}
+		}
+		if (!roots.length) {
+			const seenRoots = new Set();
+			const fiberKeyOf = (node) => Object.keys(node).find((key) => key.startsWith("__reactFiber$") || key.startsWith("__reactInternalInstance$"));
+			const rootOf = (fiber) => {
+				let cur = fiber;
+				while (cur && cur.return) cur = cur.return;
+				return cur;
+			};
+			for (const node of document.querySelectorAll("*")) {
+				const key = fiberKeyOf(node);
+				if (!key || !node[key]) continue;
+				const root = rootOf(node[key]);
+				if (!root || seenRoots.has(root)) continue;
+				seenRoots.add(root);
+				const entries = [];
+				visit(root, 0, entries);
+				roots.push(entries);
+			}
+		}
+		window.__vibiumReactFibers = fiberById;
+		return JSON.stringify({
+			roots,
+			fiberCount: Object.keys(fiberById).length,
+			source: hook ? "react-devtools-hook" : "dom-fiber-scan"
+		}, null, 2);
+	}`
+}
+
+func (h *Handlers) browserProfilerStart(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if h.cdpProfiler != nil {
+		return textResult("CDP CPU profiler already running"), nil
+	}
+	if session, err := h.startCDPProfiler(); err == nil {
+		h.cdpProfiler = session
+		return textResult("CDP CPU profiler started"), nil
+	}
+	text, err := h.callStringScript(`() => {
+		const state = {
+			startedAt: new Date().toISOString(),
+			timeOrigin: performance.timeOrigin,
+			start: performance.now(),
+			longTasks: [],
+			events: [],
+			observers: []
+		};
+		if (window.__vibiumProfiler && window.__vibiumProfiler.observers) {
+			for (const observer of window.__vibiumProfiler.observers) {
+				try { observer.disconnect(); } catch {}
+			}
+		}
+		const addObserver = (type, target) => {
+			if (!PerformanceObserver.supportedEntryTypes || !PerformanceObserver.supportedEntryTypes.includes(type)) {
+				return false;
+			}
+			try {
+				const observer = new PerformanceObserver((list) => {
+					for (const entry of list.getEntries()) {
+						target.push({
+							name: entry.name,
+							entryType: entry.entryType,
+							startTime: Math.round(entry.startTime),
+							duration: Math.round(entry.duration),
+							processingStart: entry.processingStart ? Math.round(entry.processingStart) : undefined,
+							processingEnd: entry.processingEnd ? Math.round(entry.processingEnd) : undefined
+						});
+					}
+				});
+				observer.observe({type, buffered: true, durationThreshold: 16});
+				state.observers.push(observer);
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		state.longTaskSupported = addObserver("longtask", state.longTasks);
+		state.eventSupported = addObserver("event", state.events);
+		window.__vibiumProfiler = state;
+		return JSON.stringify({
+			startedAt: state.startedAt,
+			longTaskSupported: state.longTaskSupported,
+			eventSupported: state.eventSupported
+		}, null, 2);
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start profiler: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserProfilerStop(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if h.cdpProfiler != nil {
+		profile, err := h.stopCDPProfiler()
+		if err != nil {
+			return nil, err
+		}
+		data, _ := json.MarshalIndent(profile, "", "  ")
+		return textResult(string(data)), nil
+	}
+	text, err := h.callStringScript(`() => {
+		const state = window.__vibiumProfiler;
+		if (!state) {
+			return JSON.stringify({error: "profiler is not running"}, null, 2);
+		}
+		const end = performance.now();
+		for (const observer of state.observers || []) {
+			try { observer.disconnect(); } catch {}
+		}
+		const resources = performance.getEntriesByType("resource").filter((entry) => entry.startTime >= state.start);
+		const marks = performance.getEntriesByType("mark").filter((entry) => entry.startTime >= state.start);
+		const measures = performance.getEntriesByType("measure").filter((entry) => entry.startTime >= state.start);
+		const result = {
+			startedAt: state.startedAt,
+			stoppedAt: new Date().toISOString(),
+			durationMs: Math.round(end - state.start),
+			longTasks: state.longTasks,
+			events: state.events,
+			summary: {
+				longTaskCount: state.longTasks.length,
+				longTaskDurationMs: state.longTasks.reduce((sum, entry) => sum + (entry.duration || 0), 0),
+				eventCount: state.events.length,
+				resourceCount: resources.length,
+				resourceTransferSize: resources.reduce((sum, entry) => sum + (entry.transferSize || 0), 0)
+			},
+			resources: resources.map((entry) => ({
+				name: entry.name,
+				startTime: Math.round(entry.startTime),
+				duration: Math.round(entry.duration),
+				initiatorType: entry.initiatorType,
+				transferSize: entry.transferSize || 0
+			})),
+			marks: marks.map((entry) => ({name: entry.name, startTime: Math.round(entry.startTime)})),
+			measures: measures.map((entry) => ({name: entry.name, startTime: Math.round(entry.startTime), duration: Math.round(entry.duration)}))
+		};
+		delete window.__vibiumProfiler;
+		return JSON.stringify(result, null, 2);
+	}`, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to stop profiler: %w", err)
+	}
+	return textResult(text), nil
+}
+
+func (h *Handlers) browserInspect(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if h.launchResult == nil || h.launchResult.DebuggerAddress == "" {
+		return nil, fmt.Errorf("DevTools endpoint is not available for this browser session")
+	}
+	currentURL := ""
+	if result, err := h.browserGetURL(nil); err == nil {
+		currentURL = extractToolText(result)
+	}
+	devtoolsURL, err := h.devToolsURL(currentURL)
+	if err != nil {
+		return nil, err
+	}
+	return textResult(devtoolsURL), nil
+}
+
+func (h *Handlers) startCDPProfiler() (*cdpProfilerSession, error) {
+	wsURL, err := h.devToolsWebSocketURL()
+	if err != nil {
+		return nil, err
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	session := &cdpProfilerSession{conn: conn}
+	if _, err := session.send("Profiler.enable", nil); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if _, err := session.send("Profiler.start", nil); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
+func (h *Handlers) stopCDPProfiler() (map[string]interface{}, error) {
+	session := h.cdpProfiler
+	h.cdpProfiler = nil
+	if session == nil {
+		return nil, fmt.Errorf("CDP CPU profiler is not running")
+	}
+	defer session.conn.Close()
+	msg, err := session.send("Profiler.stop", nil)
+	if err != nil {
+		return nil, err
+	}
+	var result struct {
+		Result map[string]interface{} `json:"result"`
+	}
+	if err := json.Unmarshal(msg, &result); err != nil {
+		return nil, err
+	}
+	result.Result["_vibium"] = map[string]interface{}{"profiler": "cdp-cpu"}
+	return result.Result, nil
+}
+
+func (s *cdpProfilerSession) send(method string, params map[string]interface{}) (json.RawMessage, error) {
+	s.id++
+	request := map[string]interface{}{"id": s.id, "method": method}
+	if params != nil {
+		request["params"] = params
+	}
+	if err := s.conn.WriteJSON(request); err != nil {
+		return nil, err
+	}
+	for {
+		var response json.RawMessage
+		if err := s.conn.ReadJSON(&response); err != nil {
+			return nil, err
+		}
+		var envelope struct {
+			ID    int             `json:"id"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal(response, &envelope); err != nil {
+			return nil, err
+		}
+		if envelope.ID != s.id {
+			continue
+		}
+		if len(envelope.Error) > 0 {
+			return nil, fmt.Errorf("CDP error: %s", string(envelope.Error))
+		}
+		return response, nil
+	}
+}
+
+func (h *Handlers) devToolsURL(currentURL string) (string, error) {
+	addr := h.launchResult.DebuggerAddress
+	resp, err := http.Get("http://" + addr + "/json/list")
+	if err != nil {
+		return "", fmt.Errorf("failed to query DevTools targets: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("failed to query DevTools targets: HTTP %d", resp.StatusCode)
+	}
+	var targets []struct {
+		Type                string `json:"type"`
+		URL                 string `json:"url"`
+		DevtoolsFrontendURL string `json:"devtoolsFrontendUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+		return "", fmt.Errorf("failed to decode DevTools targets: %w", err)
+	}
+	for _, target := range targets {
+		if target.Type == "page" && target.URL == currentURL && target.DevtoolsFrontendURL != "" {
+			return normalizeDevToolsURL(addr, target.DevtoolsFrontendURL), nil
+		}
+	}
+	for _, target := range targets {
+		if target.Type == "page" && target.DevtoolsFrontendURL != "" {
+			return normalizeDevToolsURL(addr, target.DevtoolsFrontendURL), nil
+		}
+	}
+	return "", fmt.Errorf("no inspectable page target found")
+}
+
+func (h *Handlers) devToolsWebSocketURL() (string, error) {
+	if h.launchResult == nil || h.launchResult.DebuggerAddress == "" {
+		return "", fmt.Errorf("DevTools endpoint is not available for this browser session")
+	}
+	currentURL := ""
+	if result, err := h.browserGetURL(nil); err == nil {
+		currentURL = extractToolText(result)
+	}
+	addr := h.launchResult.DebuggerAddress
+	resp, err := http.Get("http://" + addr + "/json/list")
+	if err != nil {
+		return "", fmt.Errorf("failed to query DevTools targets: %w", err)
+	}
+	defer resp.Body.Close()
+	var targets []struct {
+		Type                 string `json:"type"`
+		URL                  string `json:"url"`
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+		return "", err
+	}
+	for _, target := range targets {
+		if target.Type == "page" && target.URL == currentURL && target.WebSocketDebuggerURL != "" {
+			return target.WebSocketDebuggerURL, nil
+		}
+	}
+	for _, target := range targets {
+		if target.Type == "page" && target.WebSocketDebuggerURL != "" {
+			return target.WebSocketDebuggerURL, nil
+		}
+	}
+	return "", fmt.Errorf("no inspectable page target found")
+}
+
+func normalizeDevToolsURL(addr, raw string) string {
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return raw
+	}
+	return "http://" + addr + raw
+}
+
+func extractToolText(result *ToolsCallResult) string {
+	if result == nil {
+		return ""
+	}
+	for _, content := range result.Content {
+		if content.Type == "text" {
+			return content.Text
+		}
+	}
+	return ""
+}
+
+func (h *Handlers) callStringScript(fn string, args []map[string]interface{}) (string, error) {
+	s := h.newSession()
+	ctx, err := s.GetContextID()
+	if err != nil {
+		return "", err
+	}
+	if args == nil {
+		args = []map[string]interface{}{}
+	}
+	resp, err := s.SendBidiCommand("script.callFunction", map[string]interface{}{
+		"functionDeclaration": fn,
+		"target":              map[string]interface{}{"context": ctx},
+		"arguments":           args,
+		"awaitPromise":        true,
+		"resultOwnership":     "root",
+	})
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		Result struct {
+			Result struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			} `json:"result"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(resp, &result); err != nil {
+		return "", err
+	}
+	return result.Result.Result.Value, nil
 }
 
 // browserGetHTML returns the HTML content of the page or an element.
@@ -1782,6 +3208,70 @@ func (h *Handlers) browserGetTitle(args map[string]interface{}) (*ToolsCallResul
 	}, nil
 }
 
+// browserConsole returns buffered page console messages and clears them.
+func (h *Handlers) browserConsole(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if err := h.drainEvents(); err != nil {
+		return nil, err
+	}
+
+	clearOnly, _ := args["clear"].(bool)
+	messages := h.consoleBuffer
+	h.consoleBuffer = nil
+
+	if clearOnly {
+		return textResult("Cleared console messages"), nil
+	}
+	if len(messages) == 0 {
+		return textResult("No console messages"), nil
+	}
+
+	var b strings.Builder
+	for i, msg := range messages {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		typ := msg.Type
+		if typ == "" {
+			typ = "log"
+		}
+		fmt.Fprintf(&b, "%s %s", typ, msg.Text)
+	}
+	return textResult(b.String()), nil
+}
+
+// browserErrors returns buffered uncaught page errors and clears them.
+func (h *Handlers) browserErrors(args map[string]interface{}) (*ToolsCallResult, error) {
+	if err := h.ensureBrowser(); err != nil {
+		return nil, err
+	}
+	if err := h.drainEvents(); err != nil {
+		return nil, err
+	}
+
+	clearOnly, _ := args["clear"].(bool)
+	errors := h.errorBuffer
+	h.errorBuffer = nil
+
+	if clearOnly {
+		return textResult("Cleared page errors"), nil
+	}
+	if len(errors) == 0 {
+		return textResult("No page errors"), nil
+	}
+
+	var b strings.Builder
+	for i, err := range errors {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(err.Message)
+	}
+	return textResult(b.String()), nil
+}
+
 // pageClockInstall installs a fake clock on the page.
 func (h *Handlers) pageClockInstall(args map[string]interface{}) (*ToolsCallResult, error) {
 	if err := h.ensureBrowser(); err != nil {
@@ -1998,7 +3488,6 @@ func (h *Handlers) pageClockSetTimezone(args map[string]interface{}) (*ToolsCall
 		Content: []Content{{Type: "text", Text: fmt.Sprintf("Timezone set to %s", tz)}},
 	}, nil
 }
-
 
 // pollCallFunction polls a JS function until it returns a non-null/non-empty result.
 func pollCallFunction(h *Handlers, script string, args []interface{}, timeout time.Duration) (interface{}, error) {
@@ -2462,6 +3951,349 @@ func (h *Handlers) ensureBrowser() error {
 	return nil
 }
 
+func (h *Handlers) enableEventBuffering() error {
+	h.client.SetEventHandler(h.handleBidiEvent)
+	_, err := h.client.SendCommand("session.subscribe", map[string]interface{}{
+		"events": []string{
+			"log.entryAdded",
+			"browsingContext.userPromptOpened",
+			"network.beforeRequestSent",
+			"network.responseCompleted",
+			"network.fetchError",
+		},
+	})
+	return err
+}
+
+func (h *Handlers) drainEvents() error {
+	_, err := h.client.SendCommand("browsingContext.getTree", map[string]interface{}{})
+	if err != nil {
+		return fmt.Errorf("failed to drain browser events: %w", err)
+	}
+	return nil
+}
+
+func (h *Handlers) handleBidiEvent(msg string) {
+	if h.recorder != nil && h.recorder.IsRecording() {
+		h.recorder.RecordBidiEvent(msg)
+	}
+
+	var event struct {
+		Method string `json:"method"`
+		Params struct {
+			Type         string `json:"type"`
+			Method       string `json:"method"`
+			Text         string `json:"text"`
+			Context      string `json:"context"`
+			Message      string `json:"message"`
+			DefaultValue string `json:"defaultValue"`
+			Request      struct {
+				Request string          `json:"request"`
+				URL     string          `json:"url"`
+				Method  string          `json:"method"`
+				Headers []bidiHeaderRaw `json:"headers"`
+			} `json:"request"`
+			Initiator struct {
+				Type string `json:"type"`
+			} `json:"initiator"`
+			ResponseData struct {
+				Status  int             `json:"status"`
+				Headers []bidiHeaderRaw `json:"headers"`
+			} `json:"responseData"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(msg), &event); err != nil {
+		return
+	}
+	switch event.Method {
+	case "network.beforeRequestSent", "network.responseCompleted", "network.fetchError":
+		if event.Method == "network.beforeRequestSent" {
+			h.handleRouteEvent(event.Params.Request.Request, event.Params.Request.URL)
+		}
+		h.networkBuffer = append(h.networkBuffer, networkEntry{
+			Event:           event.Method,
+			RequestID:       event.Params.Request.Request,
+			URL:             event.Params.Request.URL,
+			Method:          event.Params.Request.Method,
+			Type:            event.Params.Initiator.Type,
+			Status:          event.Params.ResponseData.Status,
+			Time:            time.Now().Format(time.RFC3339Nano),
+			RequestHeaders:  convertBidiHeaders(event.Params.Request.Headers),
+			ResponseHeaders: convertBidiHeaders(event.Params.ResponseData.Headers),
+		})
+		if len(h.networkBuffer) > 500 {
+			h.networkBuffer = h.networkBuffer[len(h.networkBuffer)-500:]
+		}
+	case "log.entryAdded":
+	case "browsingContext.userPromptOpened":
+		warning := "Auto-accepted by Vibium. Use dialog pending to inspect recent dialogs."
+		h.dialogBuffer = append(h.dialogBuffer, dialogEntry{
+			Type:         event.Params.Type,
+			Message:      event.Params.Message,
+			DefaultValue: event.Params.DefaultValue,
+			Warning:      warning,
+			Time:         time.Now().Format(time.RFC3339Nano),
+		})
+		if len(h.dialogBuffer) > 50 {
+			h.dialogBuffer = h.dialogBuffer[len(h.dialogBuffer)-50:]
+		}
+		if event.Params.Context != "" {
+			_ = h.client.SendCommandNoWait("browsingContext.handleUserPrompt", map[string]interface{}{
+				"context": event.Params.Context,
+				"accept":  true,
+			})
+		}
+	default:
+		return
+	}
+
+	switch event.Params.Type {
+	case "console":
+		typ := event.Params.Method
+		if typ == "" {
+			typ = "log"
+		}
+		h.consoleBuffer = append(h.consoleBuffer, consoleEntry{
+			Type: typ,
+			Text: event.Params.Text,
+		})
+	case "javascript":
+		text := event.Params.Text
+		if text == "" {
+			text = "Unknown error"
+		}
+		h.errorBuffer = append(h.errorBuffer, pageErrorEntry{Message: text})
+	}
+}
+
+func textResult(text string) *ToolsCallResult {
+	return &ToolsCallResult{
+		Content: []Content{{
+			Type: "text",
+			Text: text,
+		}},
+	}
+}
+
+func stringArg(args map[string]interface{}, key string) string {
+	value, _ := args[key].(string)
+	return value
+}
+
+func matchURLPattern(pattern, url string) bool {
+	if pattern == "" || pattern == "**" || pattern == "*" {
+		return true
+	}
+	if strings.Contains(pattern, "*") {
+		parts := strings.Split(pattern, "*")
+		pos := 0
+		for _, part := range parts {
+			if part == "" {
+				continue
+			}
+			idx := strings.Index(url[pos:], part)
+			if idx < 0 {
+				return false
+			}
+			pos += idx + len(part)
+		}
+		return true
+	}
+	return strings.Contains(url, pattern)
+}
+
+func (h *Handlers) isURLAllowed(raw string) bool {
+	if len(h.allowedDomains) == 0 || raw == "" {
+		return true
+	}
+	if strings.HasPrefix(raw, "data:") || strings.HasPrefix(raw, "about:") || strings.HasPrefix(raw, "blob:") {
+		return true
+	}
+	host := raw
+	if idx := strings.Index(host, "://"); idx >= 0 {
+		host = host[idx+3:]
+	}
+	if idx := strings.IndexAny(host, "/?#"); idx >= 0 {
+		host = host[:idx]
+	}
+	if idx := strings.LastIndex(host, "@"); idx >= 0 {
+		host = host[idx+1:]
+	}
+	if idx := strings.LastIndex(host, ":"); idx >= 0 {
+		host = host[:idx]
+	}
+	host = strings.ToLower(host)
+	for _, domain := range h.allowedDomains {
+		domain = strings.ToLower(strings.TrimSpace(domain))
+		domain = strings.TrimPrefix(domain, "http://")
+		domain = strings.TrimPrefix(domain, "https://")
+		if idx := strings.IndexAny(domain, "/:"); idx >= 0 {
+			domain = domain[:idx]
+		}
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func convertHeadersToBidiLocal(headers map[string]interface{}) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(headers))
+	for name, value := range headers {
+		out = append(out, map[string]interface{}{
+			"name": name,
+			"value": map[string]interface{}{
+				"type":  "string",
+				"value": fmt.Sprintf("%v", value),
+			},
+		})
+	}
+	return out
+}
+
+type bidiHeaderRaw struct {
+	Name  string          `json:"name"`
+	Value json.RawMessage `json:"value"`
+}
+
+func convertBidiHeaders(headers []bidiHeaderRaw) []harHeader {
+	out := make([]harHeader, 0, len(headers))
+	for _, header := range headers {
+		value := decodeBidiHeaderValue(header.Value)
+		if header.Name != "" {
+			out = append(out, harHeader{Name: header.Name, Value: value})
+		}
+	}
+	return out
+}
+
+func decodeBidiHeaderValue(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return asString
+	}
+	var asObject struct {
+		Type  string `json:"type"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &asObject); err == nil {
+		return asObject.Value
+	}
+	return string(raw)
+}
+
+func buildHAR(events []networkEntry) map[string]interface{} {
+	entriesByID := map[string]map[string]interface{}{}
+	var ordered []map[string]interface{}
+	for _, event := range events {
+		id := event.RequestID
+		if id == "" {
+			id = event.URL
+		}
+		entry := entriesByID[id]
+		if entry == nil {
+			entry = map[string]interface{}{
+				"startedDateTime": event.Time,
+				"time":            0,
+				"request": map[string]interface{}{
+					"method":      event.Method,
+					"url":         event.URL,
+					"httpVersion": "HTTP/1.1",
+					"headers":     []interface{}{},
+					"queryString": []interface{}{},
+					"cookies":     []interface{}{},
+					"headersSize": -1,
+					"bodySize":    -1,
+				},
+				"response": map[string]interface{}{
+					"status":      0,
+					"statusText":  "",
+					"httpVersion": "HTTP/1.1",
+					"headers":     []interface{}{},
+					"cookies":     []interface{}{},
+					"content":     map[string]interface{}{"size": -1, "mimeType": ""},
+					"redirectURL": "",
+					"headersSize": -1,
+					"bodySize":    -1,
+				},
+				"cache":   map[string]interface{}{},
+				"timings": map[string]interface{}{"send": 0, "wait": 0, "receive": 0},
+				"_vibium": map[string]interface{}{"requestId": event.RequestID, "type": event.Type},
+			}
+			entriesByID[id] = entry
+			ordered = append(ordered, entry)
+		}
+		if event.Status != 0 {
+			if response, ok := entry["response"].(map[string]interface{}); ok {
+				response["status"] = event.Status
+			}
+		}
+		if len(event.RequestHeaders) > 0 {
+			if request, ok := entry["request"].(map[string]interface{}); ok {
+				request["headers"] = harHeadersToList(event.RequestHeaders)
+			}
+		}
+		if len(event.ResponseHeaders) > 0 {
+			if response, ok := entry["response"].(map[string]interface{}); ok {
+				response["headers"] = harHeadersToList(event.ResponseHeaders)
+			}
+		}
+		if event.RequestBody != "" {
+			if request, ok := entry["request"].(map[string]interface{}); ok {
+				request["postData"] = map[string]interface{}{
+					"mimeType": "",
+					"text":     event.RequestBody,
+				}
+				request["bodySize"] = len(event.RequestBody)
+			}
+		}
+		if event.ResponseBody != "" {
+			if response, ok := entry["response"].(map[string]interface{}); ok {
+				mimeType := event.ResponseMime
+				if mimeType == "" {
+					mimeType = firstHeaderValue(event.ResponseHeaders, "content-type")
+				}
+				response["content"] = map[string]interface{}{
+					"size":     len(event.ResponseBody),
+					"mimeType": mimeType,
+					"text":     event.ResponseBody,
+				}
+				response["bodySize"] = len(event.ResponseBody)
+			}
+		}
+	}
+	return map[string]interface{}{
+		"log": map[string]interface{}{
+			"version": "1.2",
+			"creator": map[string]interface{}{
+				"name":    "Vibium",
+				"version": "dev",
+			},
+			"entries": ordered,
+		},
+	}
+}
+
+func harHeadersToList(headers []harHeader) []map[string]string {
+	out := make([]map[string]string, 0, len(headers))
+	for _, header := range headers {
+		out = append(out, map[string]string{"name": header.Name, "value": header.Value})
+	}
+	return out
+}
+
+func firstHeaderValue(headers []harHeader, name string) string {
+	for _, header := range headers {
+		if strings.EqualFold(header.Name, name) {
+			return header.Value
+		}
+	}
+	return ""
+}
+
 // resolveRefsInArgs returns a copy of args with any @ref selector resolved
 // to the real CSS selector, so traces show meaningful selectors.
 func (h *Handlers) resolveRefsInArgs(args map[string]interface{}) map[string]interface{} {
@@ -2554,7 +4386,7 @@ func GetLabelJS() string {
 // mapScript returns the JS function that maps interactive elements with refs.
 // When a selector is provided, only elements within the matching subtree are returned.
 func mapScript() string {
-	return `(scopeSelector) => {
+	return `(scopeSelector, includeURLs, depth) => {
 		` + GetSelectorJS() + `
 		` + GetLabelJS() + `
 
@@ -2574,7 +4406,18 @@ func mapScript() string {
 			if (seen.has(sel)) continue;
 			seen.add(sel);
 
-			results.push({ selector: sel, label: getLabel(el) });
+			let url = "";
+			if (includeURLs) url = el.href || el.src || el.action || "";
+			let label = getLabel(el);
+			if (depth > 0) {
+				const parts = [];
+				let node = el.parentElement;
+				for (let i = 0; node && i < depth; i++, node = node.parentElement) {
+					parts.unshift(node.tagName.toLowerCase() + (node.id ? "#" + node.id : ""));
+				}
+				if (parts.length) label = parts.join(" > ") + " > " + label;
+			}
+			results.push({ selector: sel, label, url });
 		}
 
 		return JSON.stringify(results);
@@ -2591,7 +4434,14 @@ func (h *Handlers) browserMap(args map[string]interface{}) (*ToolsCallResult, er
 	if sel, ok := args["selector"].(string); ok && sel != "" {
 		scopeSelector = sel
 	}
-	result, err := h.client.CallFunction("", mapScript(), []interface{}{scopeSelector})
+	includeURLs, _ := args["urls"].(bool)
+	compact, _ := args["compact"].(bool)
+	format, _ := args["format"].(string)
+	depth := 0
+	if d, ok := args["depth"].(float64); ok {
+		depth = int(d)
+	}
+	result, err := h.client.CallFunction("", mapScript(), []interface{}{scopeSelector, includeURLs, depth})
 	if err != nil {
 		return nil, fmt.Errorf("failed to map elements: %w", err)
 	}
@@ -2601,6 +4451,7 @@ func (h *Handlers) browserMap(args map[string]interface{}) (*ToolsCallResult, er
 	var elements []struct {
 		Selector string `json:"selector"`
 		Label    string `json:"label"`
+		URL      string `json:"url"`
 	}
 	if err := json.Unmarshal([]byte(resultStr), &elements); err != nil {
 		return nil, fmt.Errorf("failed to parse map results: %w", err)
@@ -2609,10 +4460,34 @@ func (h *Handlers) browserMap(args map[string]interface{}) (*ToolsCallResult, er
 	// Build ref map and output
 	h.refMap = make(map[string]string)
 	var lines []string
+	var structured []map[string]string
 	for i, el := range elements {
 		ref := fmt.Sprintf("@e%d", i+1)
 		h.refMap[ref] = el.Selector
-		lines = append(lines, fmt.Sprintf("%s %s", ref, el.Label))
+		structured = append(structured, map[string]string{
+			"ref":      ref,
+			"selector": el.Selector,
+			"label":    el.Label,
+			"url":      el.URL,
+		})
+		if compact {
+			if includeURLs && el.URL != "" {
+				lines = append(lines, fmt.Sprintf("%s %s", ref, el.URL))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s %s", ref, el.Selector))
+			}
+		} else if includeURLs && el.URL != "" {
+			lines = append(lines, fmt.Sprintf("%s %s url=%q", ref, el.Label, el.URL))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s %s", ref, el.Label))
+		}
+	}
+
+	if format == "json" {
+		data, _ := json.MarshalIndent(structured, "", "  ")
+		output := string(data)
+		h.lastMap = output
+		return textResult(output), nil
 	}
 
 	output := strings.Join(lines, "\n")
@@ -3030,6 +4905,28 @@ func (h *Handlers) browserDialogDismiss(args map[string]interface{}) (*ToolsCall
 	}, nil
 }
 
+func (h *Handlers) browserDialogPending(args map[string]interface{}) (*ToolsCallResult, error) {
+	clear, _ := args["clear"].(bool)
+	data, _ := json.MarshalIndent(h.dialogBuffer, "", "  ")
+	if clear {
+		h.dialogBuffer = nil
+	}
+	return textResult(string(data)), nil
+}
+
+func (h *Handlers) browserActivity(args map[string]interface{}) (*ToolsCallResult, error) {
+	limit := 50
+	if raw, ok := args["limit"].(float64); ok && raw > 0 {
+		limit = int(raw)
+	}
+	entries := h.activityBuffer
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	data, _ := json.MarshalIndent(entries, "", "  ")
+	return textResult(string(data)), nil
+}
+
 // browserGetCookies returns all cookies.
 func (h *Handlers) browserGetCookies(args map[string]interface{}) (*ToolsCallResult, error) {
 	if err := h.ensureBrowser(); err != nil {
@@ -3325,6 +5222,15 @@ func (h *Handlers) browserSetViewport(args map[string]interface{}) (*ToolsCallRe
 	if d, ok := args["devicePixelRatio"].(float64); ok {
 		dpr = d
 	}
+	metadata := deviceMetadata{
+		UserAgent: stringArg(args, "userAgent"),
+	}
+	if v, ok := args["isMobile"].(bool); ok {
+		metadata.IsMobile = v
+	}
+	if v, ok := args["hasTouch"].(bool); ok {
+		metadata.HasTouch = v
+	}
 
 	s := h.newSession()
 	ctx, err := s.GetContextID()
@@ -3334,10 +5240,18 @@ func (h *Handlers) browserSetViewport(args map[string]interface{}) (*ToolsCallRe
 	if err := api.SetViewport(s, ctx, int(width), int(height), dpr); err != nil {
 		return nil, fmt.Errorf("failed to set viewport: %w", err)
 	}
+	if metadata.UserAgent != "" || metadata.IsMobile || metadata.HasTouch {
+		if err := h.applyDeviceMetadata(s, ctx, metadata); err != nil {
+			return nil, fmt.Errorf("failed to apply device metadata: %w", err)
+		}
+	}
 
 	msg := fmt.Sprintf("Viewport set to %dx%d", int(width), int(height))
 	if dpr > 0 {
 		msg += fmt.Sprintf(" (DPR: %.1f)", dpr)
+	}
+	if metadata.UserAgent != "" || metadata.IsMobile || metadata.HasTouch {
+		msg += " with device metadata"
 	}
 
 	return &ToolsCallResult{
@@ -3346,6 +5260,37 @@ func (h *Handlers) browserSetViewport(args map[string]interface{}) (*ToolsCallRe
 			Text: msg,
 		}},
 	}, nil
+}
+
+func (h *Handlers) applyDeviceMetadata(s api.Session, ctx string, metadata deviceMetadata) error {
+	script := deviceMetadataScript(metadata)
+	_, _ = h.browserAddInitScript(map[string]interface{}{"script": script, "userContext": "default"})
+	_, err := api.CallScript(s, ctx, "() => { "+script+"; return true; }", []map[string]interface{}{})
+	return err
+}
+
+func deviceMetadataScript(metadata deviceMetadata) string {
+	data, _ := json.Marshal(metadata)
+	return fmt.Sprintf(`
+const vibiumDevice = %s;
+const defineNavigator = (name, value) => {
+  try {
+    Object.defineProperty(Navigator.prototype, name, { configurable: true, get: () => value });
+  } catch (_) {
+    try { Object.defineProperty(navigator, name, { configurable: true, get: () => value }); } catch (_) {}
+  }
+};
+if (vibiumDevice.UserAgent) defineNavigator("userAgent", vibiumDevice.UserAgent);
+defineNavigator("maxTouchPoints", vibiumDevice.HasTouch ? 5 : 0);
+defineNavigator("msMaxTouchPoints", vibiumDevice.HasTouch ? 5 : 0);
+try {
+  window.__VIBIUM_DEVICE__ = {
+    userAgent: vibiumDevice.UserAgent || navigator.userAgent,
+    isMobile: !!vibiumDevice.IsMobile,
+    hasTouch: !!vibiumDevice.HasTouch
+  };
+} catch (_) {}
+`, string(data))
 }
 
 // browserGetViewport returns the current viewport dimensions.
@@ -3710,10 +5655,6 @@ func (h *Handlers) browserRecordStart(args map[string]interface{}) (*ToolsCallRe
 			"browsingContext.fragmentNavigated",
 		},
 	})
-	h.client.SetEventHandler(func(msg string) {
-		h.recorder.RecordBidiEvent(msg)
-	})
-
 	return &ToolsCallResult{
 		Content: []Content{{
 			Type: "text",
@@ -3726,11 +5667,6 @@ func (h *Handlers) browserRecordStart(args map[string]interface{}) (*ToolsCallRe
 func (h *Handlers) browserRecordStop(args map[string]interface{}) (*ToolsCallResult, error) {
 	if h.recorder == nil {
 		return nil, fmt.Errorf("no recording in progress")
-	}
-
-	// Stop forwarding events to the recorder
-	if h.client != nil {
-		h.client.SetEventHandler(nil)
 	}
 
 	// Stop screenshot goroutine before stopping the recorder
@@ -3917,7 +5853,7 @@ func (h *Handlers) browserRestoreStorage(args map[string]interface{}) (*ToolsCal
 	}
 
 	var state struct {
-		Cookies []bidi.Cookie `json:"cookies"`
+		Cookies []bidi.Cookie   `json:"cookies"`
 		Storage json.RawMessage `json:"storage"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {

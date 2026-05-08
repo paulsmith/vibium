@@ -53,7 +53,24 @@ func newDialogCmd() *cobra.Command {
 		},
 	}
 
+	pendingCmd := &cobra.Command{
+		Use:   "pending",
+		Short: "List recent dialogs auto-handled by Vibium",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			clear, _ := cmd.Flags().GetBool("clear")
+			result, err := daemonCall("browser_dialog_pending", map[string]interface{}{"clear": clear})
+			if err != nil {
+				printError(err)
+				return
+			}
+			printResult(result)
+		},
+	}
+	pendingCmd.Flags().Bool("clear", false, "Clear buffered dialog records after listing")
+
 	dialogCmd.AddCommand(acceptCmd)
 	dialogCmd.AddCommand(dismissCmd)
+	dialogCmd.AddCommand(pendingCmd)
 	return dialogCmd
 }

@@ -248,6 +248,45 @@ describe('Daemon CLI: Screenshot --full-page', () => {
   });
 });
 
+describe('Daemon CLI: console and errors commands', () => {
+  before(() => {
+    stopDaemon();
+    clicker('daemon start --headless');
+    clicker('go https://example.com');
+  });
+
+  after(() => {
+    stopDaemon();
+  });
+
+  test('console prints and clears buffered console messages', () => {
+    clicker('console --clear');
+    clicker('eval "console.log(\'hello from console command\'); \'ok\';"');
+
+    const first = clickerJSON('console');
+    assert.strictEqual(first.ok, true);
+    assert.match(first.result, /log hello from console command/);
+
+    const second = clickerJSON('console');
+    assert.strictEqual(second.ok, true);
+    assert.strictEqual(second.result, 'No console messages');
+  });
+
+  test('errors prints and clears buffered page errors', () => {
+    clicker('errors --clear');
+    clicker('eval "setTimeout(() => { throw new Error(\'boom from errors command\'); }, 0); \'ok\';"');
+    clicker('sleep 100');
+
+    const first = clickerJSON('errors');
+    assert.strictEqual(first.ok, true);
+    assert.match(first.result, /boom from errors command/);
+
+    const second = clickerJSON('errors');
+    assert.strictEqual(second.ok, true);
+    assert.strictEqual(second.result, 'No page errors');
+  });
+});
+
 describe('Daemon CLI: quit command', () => {
   before(() => {
     stopDaemon();

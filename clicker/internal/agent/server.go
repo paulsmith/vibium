@@ -128,6 +128,10 @@ type ServerOptions struct {
 	ScreenshotDir  string      // Directory for saving screenshots (empty = disabled)
 	ConnectURL     string      // Remote BiDi WebSocket URL (empty = local browser)
 	ConnectHeaders http.Header // Headers for remote WebSocket connection
+	ProfileDir     string
+	Extensions     []string
+	InitScripts    []string
+	AllowedDomains []string
 }
 
 // NewServer creates a new MCP server.
@@ -135,7 +139,7 @@ func NewServer(version string, opts ServerOptions) *Server {
 	return &Server{
 		reader:   bufio.NewReader(os.Stdin),
 		writer:   os.Stdout,
-		handlers: NewHandlers(opts.ScreenshotDir, false, opts.ConnectURL, opts.ConnectHeaders),
+		handlers: NewHandlers(opts.ScreenshotDir, false, opts.ConnectURL, opts.ConnectHeaders, opts.ProfileDir, opts.Extensions, opts.InitScripts, opts.AllowedDomains),
 		version:  version,
 	}
 }

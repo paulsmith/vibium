@@ -35,8 +35,12 @@ The first command installs Vibium and the `vibium` binary, and downloads Chrome.
 # Map & interact (the core workflow)
 vibium go https://var.parts           # navigate to URL
 vibium map                            # map interactive elements → @e1, @e2, ...
+vibium map --urls --compact           # compact map with target URLs
 vibium click @e1                      # click using ref
 vibium diff map                       # see what changed
+vibium diff screenshot --baseline before.png -o diff.png
+vibium batch "go https://var.parts" "map" "title"
+vibium chat --print-prompt "find the login button"
 
 # Find elements (semantic — no CSS needed)
 vibium find text "Sign In"            # find by visible text
@@ -46,6 +50,19 @@ vibium find role button               # find by ARIA role
 
 # Read & capture
 vibium text                           # get all page text
+vibium console                        # show console logs since last read
+vibium errors                         # show uncaught JS errors since last read
+vibium vitals                         # page timing and Web Vitals
+vibium react tree                     # inspect React fiber tree when available
+vibium react renders start            # track React commit activity
+vibium profiler start                 # start lightweight performance profiling
+vibium profiler stop                  # print collected profile data
+vibium inspect                        # print current page DevTools URL
+vibium dashboard start                # local observability dashboard on :4848
+vibium network requests               # show buffered network events
+vibium network route "**/api" --body '{"ok":true}' --content-type application/json
+vibium network har start              # start HAR recording
+vibium network har stop -o app.har    # save HAR file
 vibium screenshot -o page.png         # capture screenshot
 vibium screenshot --annotate -o a.png # annotated with element labels
 vibium pdf -o page.pdf                # save page as PDF
@@ -65,7 +82,26 @@ vibium fill @e2 "hello@example.com"   # fill input using ref
 vibium select @e3 "US"               # pick dropdown option
 vibium check @e4                      # check a checkbox
 vibium press Enter                    # press a key
+vibium keys down Shift                # hold a key
+vibium keys insert "hello"            # insert text without key events
+vibium clipboard paste "hello"        # paste into focused element
+vibium init-script add preload.js     # run JS before page scripts
+vibium doctor --quick --json          # check local setup
+vibium --config vibium.json go https://example.com
+vibium --profile-dir ./chrome-profile go https://example.com
+vibium --session-name checkout go https://example.com
+vibium --profile Default go https://example.com
+vibium --auto-connect title
+vibium --engine lightpanda title
+vibium --provider browserbase start
+vibium --extension ./my-extension go https://example.com
+vibium --init-script ./preload.js go https://example.com
+vibium --allowed-domain example.com go https://example.com
+vibium --action-policy policy.json --confirm-actions --content-boundaries --max-output 4000 text
+VIBIUM_AUTH_KEY=secret vibium auth save demo --username user --password-stdin
 ```
+
+Config files can reference [docs/config.schema.json](docs/config.schema.json) with a `$schema` field for editor validation.
 
 Full command list: [SKILL.md](skills/vibe-check/SKILL.md)
 

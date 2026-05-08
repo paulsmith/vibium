@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vibium.dev/schemas/config.schema.json",
+  "title": "Vibium configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "headless": {
+      "type": "boolean",
+      "description": "Run Chrome without a visible browser window."
+    },
+    "screenshotDir": {
+      "type": "string",
+      "description": "Directory where screenshot commands may save files."
+    },
+    "profileDir": {
+      "type": "string",
+      "description": "Persistent Chrome profile directory."
+    },
+    "sessionName": {
+      "type": "string",
+      "description": "Managed persistent Vibium session profile name."
+    },
+    "profile": {
+      "type": "string",
+      "description": "Local Chrome profile name to copy and reuse."
+    },
+    "provider": {
+      "type": "string",
+      "enum": ["agentcore", "browserbase", "browserless", "browser-use", "kernel"],
+      "description": "Remote browser provider to resolve from provider-specific environment variables."
+    },
+    "autoConnect": {
+      "type": "boolean",
+      "description": "Discover and connect to a local running WebDriver BiDi endpoint before launching Chrome."
+    },
+    "engine": {
+      "type": "string",
+      "enum": ["chrome", "lightpanda"],
+      "description": "Browser engine. Lightpanda requires a configured BiDi/WebSocket endpoint."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Chrome extension directories to load."
+    },
+    "initScripts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "JavaScript files to install before page scripts."
+    },
+    "allowedDomains": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Domains allowed for navigation and intercepted network traffic."
+    },
+    "actionPolicy": {
+      "type": "string",
+      "description": "Path to an action policy JSON file."
+    },
+    "maxOutput": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum text output bytes before truncation."
+    },
+    "confirmActions": {
+      "type": "boolean",
+      "description": "Prompt before daemon-backed browser actions."
+    },
+    "contentBoundaries": {
+      "type": "boolean",
+      "description": "Wrap daemon text output in untrusted-content boundary markers."
+    },
+    "connectUrl": {
+      "type": "string",
+      "description": "Remote WebDriver BiDi endpoint."
+    },
+    "connectApiKey": {
+      "type": "string",
+      "description": "Bearer token for the remote BiDi endpoint."
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Environment variables to set when not already present."
+    },
+    "commands": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      },
+      "description": "Command-specific default flag values keyed by command path or command name."
+    }
+  }
+}

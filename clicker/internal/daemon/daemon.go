@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vibium/clicker/internal/log"
 	"github.com/vibium/clicker/internal/agent"
+	"github.com/vibium/clicker/internal/log"
 	"github.com/vibium/clicker/internal/paths"
 )
 
@@ -38,12 +38,16 @@ type Options struct {
 	IdleTimeout    time.Duration
 	ConnectURL     string      // Remote BiDi WebSocket URL (empty = local browser)
 	ConnectHeaders http.Header // Headers for remote WebSocket connection
+	ProfileDir     string
+	Extensions     []string
+	InitScripts    []string
+	AllowedDomains []string
 }
 
 // New creates a new Daemon instance.
 func New(opts Options) *Daemon {
 	return &Daemon{
-		handlers:     agent.NewHandlers(opts.ScreenshotDir, opts.Headless, opts.ConnectURL, opts.ConnectHeaders),
+		handlers:     agent.NewHandlers(opts.ScreenshotDir, opts.Headless, opts.ConnectURL, opts.ConnectHeaders, opts.ProfileDir, opts.Extensions, opts.InitScripts, opts.AllowedDomains),
 		version:      opts.Version,
 		idleTimeout:  opts.IdleTimeout,
 		startTime:    time.Now(),

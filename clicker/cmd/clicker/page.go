@@ -25,12 +25,19 @@ func newPageCmd() *cobra.Command {
   # Open a blank new page
 
   vibium page new https://example.com
-  # Open a new page and navigate to URL`,
+  # Open a new page and navigate to URL
+
+  vibium page new --label docs https://example.com
+  # Open a labeled page`,
 		Args: cobra.MaximumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			toolArgs := map[string]interface{}{}
 			if len(args) == 1 {
 				toolArgs["url"] = args[0]
+			}
+			label, _ := cmd.Flags().GetString("label")
+			if label != "" {
+				toolArgs["label"] = label
 			}
 
 			result, err := daemonCall("browser_new_page", toolArgs)
@@ -41,6 +48,7 @@ func newPageCmd() *cobra.Command {
 			printResult(result)
 		},
 	}
+	newCmd.Flags().String("label", "", "Human-readable label for this page")
 
 	closeCmd := &cobra.Command{
 		Use:   "close [index]",
@@ -72,13 +80,16 @@ func newPageCmd() *cobra.Command {
 	}
 
 	switchCmd := &cobra.Command{
-		Use:   "switch [index or url]",
-		Short: "Switch to a browser page by index or URL substring",
+		Use:   "switch [index, url, or label]",
+		Short: "Switch to a browser page by index, URL substring, or label",
 		Example: `  vibium page switch 1
   # Switch to page at index 1
 
   vibium page switch google.com
-  # Switch to page containing "google.com" in URL`,
+  # Switch to page containing "google.com" in URL
+
+  vibium page switch docs
+  # Switch to a labeled page`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			toolArgs := map[string]interface{}{}
@@ -87,6 +98,7 @@ func newPageCmd() *cobra.Command {
 			if idx, err := strconv.Atoi(args[0]); err == nil {
 				toolArgs["index"] = float64(idx)
 			} else {
+				toolArgs["label"] = args[0]
 				toolArgs["url"] = args[0]
 			}
 

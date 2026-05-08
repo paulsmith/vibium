@@ -712,6 +712,42 @@ func PressKey(s Session, context, key string) error {
 	return err
 }
 
+// KeyDown holds a key down until a later KeyUp call.
+func KeyDown(s Session, context, key string) error {
+	params := map[string]interface{}{
+		"context": context,
+		"actions": []map[string]interface{}{
+			{
+				"type": "key",
+				"id":   "keyboard",
+				"actions": []map[string]interface{}{
+					{"type": "keyDown", "value": bidi.ResolveKey(key)},
+				},
+			},
+		},
+	}
+	_, err := s.SendBidiCommand("input.performActions", params)
+	return err
+}
+
+// KeyUp releases a key previously held down.
+func KeyUp(s Session, context, key string) error {
+	params := map[string]interface{}{
+		"context": context,
+		"actions": []map[string]interface{}{
+			{
+				"type": "key",
+				"id":   "keyboard",
+				"actions": []map[string]interface{}{
+					{"type": "keyUp", "value": bidi.ResolveKey(key)},
+				},
+			},
+		},
+	}
+	_, err := s.SendBidiCommand("input.performActions", params)
+	return err
+}
+
 // isChecked runs JS to check if an element is checked (for checkboxes/radios).
 func (r *Router) isChecked(session *BrowserSession, context string, ep ElementParams) (bool, error) {
 	return IsChecked(NewAPISession(r, session, context), context, ep)
@@ -991,7 +1027,7 @@ func ScrollWheel(s Session, context string, x, y, deltaX, deltaY int) error {
 				"id":   "wheel",
 				"actions": []map[string]interface{}{
 					{
-						"type":    "scroll",
+						"type":   "scroll",
 						"x":      x,
 						"y":      y,
 						"deltaX": deltaX,
@@ -1165,4 +1201,3 @@ func buildDispatchEventScript(ep ElementParams, eventType, initJSON string) (str
 	`
 	return script, args
 }
-
